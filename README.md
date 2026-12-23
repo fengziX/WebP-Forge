@@ -1,2 +1,123 @@
-# WebP-Forge
-以固定参数压缩/转换图片(本子)成Webp格式.
+# WebP Forge
+
+**A focused, benchmark-tuned batch WebP compressor for Windows.**
+
+Add folders or files, pick an output folder, press **Start** — WebP Forge shrinks your image library with fixed, sensible settings, never touches your originals, and stays out of your way while it works.
+
+> 中文说明见文末 [中文简介](#中文简介)。界面目前为中文。
+
+---
+
+## Features
+
+- **Folders or files, multi-select** — pick several folders at once in the native Windows dialog (Ctrl/Shift), or select many files; folders keep their original directory structure in the output.
+- **Fixed presets tuned on real data** (200-image benchmark):
+
+  | Input | What happens |
+  |---|---|
+  | JPG / JPEG / TIFF | `cwebp -q 82 -m 6 -sharp_yuv`, metadata stripped |
+  | PNG | `cwebp -q 85`; if the result is still > 30% of the original (dense screentone/noise), it also tries `-near_lossless 60` and keeps the smaller one |
+  | GIF | `gif2webp` **lossless** with `-min_size`: pixel-identical, timing and loop preserved, duplicate frames merged |
+  | BMP | Decoded to a temporary PNG, then the PNG preset |
+  | Anything else (incl. existing `.webp`) | Copied to the output **as-is**, byte for byte — nothing is lost |
+
+- **Safe by default** — originals are never modified or deleted; files that wouldn't get smaller are skipped; a name collision (e.g. `a.jpg` + existing `a.webp`) is resolved by naming the converted file `a (2).webp`.
+- **Fast without freezing your PC** — parallel encoder processes (default: CPU threads − 2, adjustable 1–N in the app), all running at *below-normal* priority. Idle cores are fully used; foreground apps still win.
+- **Cancel + resume** — stop anytime or just close the app: finished outputs are already safely written. Run again with the same source and output folder and completed files are skipped (stale hidden temp files are cleaned up, changed sources are reconverted).
+- **Single-file exe, no install, no network** — everything (encoders included) is bundled in one ~32 MB executable.
+
+> Note on GPU: WebP encoding via libwebp is CPU-only; there is no GPU encoding path, so the app deliberately uses none. Performance comes from multi-process CPU parallelism.
+
+---
+
+## Download & use
+
+1. Download **`WebP-Forge-v1.5.exe`** from [Releases](https://github.com/fengziX/WebP-Forge/releases/latest).
+2. Double-click it (Windows 10/11, 64-bit). The first launch takes 1–3 seconds to unpack.
+   The exe is unsigned, so SmartScreen may show *"Windows protected your PC"* → **More info → Run anyway**.
+3. Add folders/files → choose an output folder → **Start**.
+
+During a run you get a progress bar, speed, ETA and a log. Press **Cancel** at any time; completed files stay valid and the next run resumes automatically.
+
+---
+
+## Command line (optional)
+
+The GUI is built on a single-file CLI with the same defaults:
+
+```powershell
+# mirror a folder tree into a separate output folder (originals untouched)
+python convert_to_webp.py --src "D:\pictures" --out "D:\pictures_webp" --workers 12
+
+# convert in place: delete the original only after a smaller, valid output is written
+python convert_to_webp.py --src "D:\pictures" --replace --workers 12
+```
+
+Useful options: `--jpg-quality 85`, `--png-quality 90`, `--effort 4` (faster), `--keep-icc`,
+`--gif-mode mixed|lossy|avif|skip` (GIF experiments: `mixed` is lossy WebP, `avif` writes animated AVIF and is much smaller but needs a player that supports it).
+
+---
+
+## Run from source
+
+Requires **Python 3.10+** (tested on 3.14) on Windows x64.
+
+```powershell
+pip install pillow customtkinter
+python scripts/fetch_tools.py     # downloads official libwebp 1.6.0 cwebp.exe + gif2webp.exe into tools/
+python webp_gui.py
+```
+
+`fetch_tools.py` pulls the official Windows x64 zip from Google's libwebp release storage and extracts only the two encoder tools into `tools/`. (They are not committed to this repo.)
+
+## Build the single exe
+
+```powershell
+pip install pyinstaller pillow customtkinter
+python scripts/fetch_tools.py
+pyinstaller --noconfirm --clean --onefile --windowed --name "WebP-Forge" --icon app_icon.ico ^
+  --collect-all customtkinter --add-data "tools;tools" --add-data "app_icon.ico;." ^
+  --hidden-import PIL.Image --hidden-import PIL.PngImagePlugin webp_gui.py
+```
+
+The result is `dist/WebP-Forge.exe`. (The released exe additionally hides unused console windows and runs encoders at below-normal priority, which the source already does.)
+
+---
+
+## Project layout
+
+```
+webp_gui.py             Windows GUI (CustomTkinter, Chinese UI)
+convert_to_webp.py      converter core + CLI (cwebp / gif2webp / Pillow for BMP)
+win_folder_dialog.py    native multi-select folder dialog (Windows COM, pure ctypes)
+scripts/fetch_tools.py  downloads official cwebp.exe / gif2webp.exe into tools/
+app_icon.ico            application icon
+LICENSE                 MIT
+```
+
+`tools/` is created by `fetch_tools.py` and ignored by git.
+
+---
+
+## Notes & limitations
+
+- Windows 10/11 x64 only; the UI text is currently Chinese.
+- EXIF orientation is not applied (metadata is stripped) — rotate photos with orientation ≠ 1 beforehand.
+- TIFF is routed through cwebp but wasn't present in the test library; 16-bit PNG / multi-page TIFF are untested.
+- Third-party components: [libwebp](https://developers.google.com/speed/webp/) (`cwebp`, `gif2webp`; BSD-3-Clause), CustomTkinter (MIT), Pillow (HPND), PyInstaller bootloader (GPL-2.0 with bundling exception). The release exe bundles the libwebp tools; their license terms apply.
+
+## License
+
+[MIT](LICENSE)
+
+---
+
+## 中文简介
+
+- 从 [Releases](https://github.com/fengziX/WebP-Forge/releases/latest) 下载 `WebP-Forge-v1.5.exe`，双击即用（Windows 10/11 64 位；首次启动约 1–3 秒解压；未签名，SmartScreen 选「更多信息 → 仍要运行」）。
+- 「添加文件夹」支持系统原生多选（Ctrl/Shift）；支持同时添加多个文件；也可直接拖入多个文件夹。
+- 固定规则：JPG/JPEG/TIFF → q82；PNG → q85（有损不划算时自动改用 near-lossless 60 取更小者）；GIF → 无损动图 WebP（保留时长与循环）；BMP → q85；其他格式（含已有 `.webp`）原样复制到输出目录。
+- 原文件永不修改；压缩后没变小则跳过；同名冲突时原文件保留原名，转换结果自动加 `(2)`。
+- 并行进程数可在界面 1–CPU 线程数之间调整（默认 CPU−2，低优先级运行，不卡前台）。
+- 「取消压缩」或关窗口都安全，已完成文件都在输出目录；下次选同样的内容与输出目录点「开始压缩」会自动断点续传。
+- 想用源码运行：`pip install pillow customtkinter` → `python scripts/fetch_tools.py` → `python webp_gui.py`。

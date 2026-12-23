@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+*.exe
+tools/
+build/
+dist/
+*.spec
