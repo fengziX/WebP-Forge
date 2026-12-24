@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WebP 批量压缩工具（GUI） v1.5
+"""WebP 批量压缩工具（GUI） v1.6
 
 功能：添加文件夹（系统原生对话框，可多选）/ 添加文件（可多选）→ 选择输出文件夹 → 开始压缩（无预览）。
 固定压缩规则（与 convert_to_webp.py 默认值一致）：
@@ -9,15 +9,20 @@
   BMP           : Pillow 解码为临时 PNG 后走 PNG 流程（q85）
   非支持格式（含已有 .webp 与其他任意文件）：不压缩，原样复制一份到输出目录（保持镜像结构）。
   输出不比原文件小则自动跳过；原文件永不修改/删除。
-  断点续传：同一输出目录再次开始时会跳过已存在且完整的输出（按修改时间判断是否过期），
+  断点续传/进度保存：同一输出目录再次开始时会跳过已存在且完整的输出（按修改时间判断是否过期），
             并自动清理上次中断遗留的隐藏临时文件；已变化的源文件会重新处理。
+            会话与进度自动保存到 %LOCALAPPDATA%\\WebPForge\\session.json，重开程序自动恢复
+            上次的来源列表、输出目录、并行数与进度统计；上次判定“压缩后没变小”的文件也会记住，
+            续传时不再重复压缩。续传核对采用并行 stat，并在界面显示核对进度。
 性能策略：并行进程数可在界面调整（1..CPU 逻辑线程，默认 CPU线程-2，上限 16）；
         所有编码子进程以“低于正常”优先级运行（BELOW_NORMAL_PRIORITY_CLASS），
         空闲时可吃满 CPU，有前台程序时自动让路，不会把整机拖死。
 """
 import concurrent.futures as cf
+import json
 import os
 import re
+import stat
 import shutil
 import sys
 import threading
@@ -107,6 +112,152 @@ def cleanup_stale_temps(dirs):
     return removed
 
 
+STATE_VERSION = 1
+
+
+def _state_dir():
+    d = os.environ.get("WEBPFORGE_STATE_DIR")
+    if not d:
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        d = os.path.join(base, "WebPForge")
+    return d
+
+
+def state_path():
+    return os.path.join(_state_dir(), "session.json")
+
+
+def load_state():
+    try:
+        with open(state_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_state(data):
+    try:
+        d = _state_dir()
+        os.makedirs(d, exist_ok=True)
+        path = state_path()
+        tmp = path + f".{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def norm_key(path):
+    try:
+        return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+    except Exception:
+        return os.path.normcase(path)
+
+
+def job_identity(dest, sources):
+    dest_str = (dest or "").strip().strip('"')
+    dest_norm = norm_key(dest_str) if dest_str else ""
+    paths = [norm_key(s["path"]) for s in sources]
+    return dest_norm, paths
+
+
+def prefilter_resume(tasks, copies, prev_skips, progress_cb=None, threads=None):
+    """续传预检查（并行 stat）：返回 (rem_tasks, rem_copies, stats)。
+
+    stats: done_comp / done_copy / prev_skip / checked / total
+    prev_skips: {norm_key(dst): [src_size, src_mtime]} —— 上次压缩后未变小而跳过的记录。
+    """
+    if threads is None:
+        threads = min(16, max(4, os.cpu_count() or 4))
+    prev_skips = prev_skips or {}
+    stats = {"done_comp": 0, "done_copy": 0, "prev_skip": 0, "checked": 0, "total": len(tasks) + len(copies)}
+    rem_tasks = []
+    rem_copies = []
+    if not tasks and not copies:
+        return rem_tasks, rem_copies, stats
+
+    def check_task(t):
+        _, src_f, dst_f, _ = t
+        try:
+            sd = os.stat(dst_f)
+        except OSError:
+            rec = prev_skips.get(norm_key(dst_f))
+            if rec:
+                try:
+                    ss = os.stat(src_f)
+                    if int(rec[0]) == ss.st_size and abs(float(rec[1]) - ss.st_mtime) <= 1.0:
+                        return t, "prev_skip"
+                except OSError:
+                    pass
+            return t, "todo"
+        try:
+            ss = os.stat(src_f)
+        except OSError:
+            return t, "todo"
+        if (stat.S_ISREG(sd.st_mode) and sd.st_size > 0
+                and sd.st_mtime >= ss.st_mtime - 1 and core.is_webp_file(dst_f)):
+            return t, "done_comp"
+        return t, "todo"
+
+    def check_copy(t):
+        _, src_f, dst_f = t
+        try:
+            sd = os.stat(dst_f)
+            ss = os.stat(src_f)
+        except OSError:
+            return t, "todo"
+        if stat.S_ISREG(sd.st_mode) and sd.st_size == ss.st_size and sd.st_mtime >= ss.st_mtime - 1:
+            return t, "done_copy"
+        return t, "todo"
+
+    counter = [0]
+    last_cb = [0.0]
+
+    def tick(n):
+        counter[0] += n
+        stats["checked"] = counter[0]
+        if progress_cb:
+            now = time.time()
+            if now - last_cb[0] >= 0.25 or counter[0] >= stats["total"]:
+                last_cb[0] = now
+                try:
+                    progress_cb(counter[0], stats["total"])
+                except Exception:
+                    pass
+
+    for fn, items, is_task in ((check_task, tasks, True), (check_copy, copies, False)):
+        if not items:
+            continue
+        chunk_size = 128
+        chunks = [items[i:i + chunk_size] for i in range(0, len(items), chunk_size)]
+        if len(items) <= 32 or threads <= 1:
+            for ch in chunks:
+                for t in ch:
+                    tt, st = fn(t)
+                    if st == "todo":
+                        (rem_tasks if is_task else rem_copies).append(tt)
+                    else:
+                        stats[st] += 1
+                tick(len(ch))
+            continue
+        with cf.ThreadPoolExecutor(max_workers=threads) as ex:
+            futs = {ex.submit(lambda ch=ch, fn=fn: [fn(t) for t in ch]): len(ch) for ch in chunks}
+            for fut in cf.as_completed(futs):
+                try:
+                    res = fut.result()
+                except Exception:
+                    res = []
+                for tt, st in res:
+                    if st == "todo":
+                        (rem_tasks if is_task else rem_copies).append(tt)
+                    else:
+                        stats[st] += 1
+                tick(futs[fut])
+    return rem_tasks, rem_copies, stats
+
+
 def copy_one(task):
     """原样复制一个文件到输出目录（写临时文件后原子改名）。"""
     (idx, src, dst) = task
@@ -162,11 +313,26 @@ class App(ctk.CTk):
         self._last_ui = 0.0
         self.output_dir = ""
         self._last_dir = os.path.expanduser("~")
-        self.workers = DEFAULT_WORKERS
-        self.workers_var = ctk.StringVar(value=str(DEFAULT_WORKERS))
+        self._state_lock = threading.Lock()
+        self._ui_ready = False
+        saved = load_state()
+        self._job = saved.get("job") if isinstance(saved.get("job"), dict) else {}
+        self._last_run = saved.get("last_run") if isinstance(saved.get("last_run"), dict) else None
+        init_workers = DEFAULT_WORKERS
+        try:
+            init_workers = max(1, min(MAX_WORKERS, int(saved.get("workers", DEFAULT_WORKERS))))
+        except Exception:  # noqa
+            pass
+        self.workers = init_workers
+        self.workers_var = ctk.StringVar(value=str(init_workers))
         self.lock_label_var = ctk.StringVar(value="")
+        self._run_sources = []
+        self._run_dest = ""
+        self._run_workers = init_workers
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._restore_session(saved)
+        self._ui_ready = True
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
@@ -242,6 +408,8 @@ class App(ctk.CTk):
                                        fg_color="#FFFFFF", border_color=LINE, text_color=TEXT,
                                        placeholder_text="选择压缩后的输出文件夹…")
         self.entry_dest.grid(row=0, column=1, sticky="ew", padx=(4, 10), pady=14)
+        self.entry_dest.bind("<FocusOut>", lambda _e: self._save_session())
+        self.entry_dest.bind("<Return>", lambda _e: self._save_session())
         ctk.CTkButton(card2, text="选择文件夹", width=108, height=38, corner_radius=8, font=f_btn,
                       fg_color=SOFT, text_color=TEXT, hover_color="#EAF2FB", border_width=1, border_color=LINE,
                       command=self._pick_dest).grid(row=0, column=2, padx=(0, 24), pady=14)
@@ -255,7 +423,7 @@ class App(ctk.CTk):
         self.opt_workers.grid(row=0, column=5, padx=(4, 10), pady=14)
         ctk.CTkLabel(card2, text=f"1–{MAX_WORKERS}，默认 {DEFAULT_WORKERS}（本机 {CPU_THREADS} 线程，低优先级不卡前台）",
                      font=f_small, text_color=SUB).grid(row=0, column=6, sticky="w", padx=(0, 24), pady=14)
-        self._on_workers_change(str(DEFAULT_WORKERS))
+        self._on_workers_change(self.workers_var.get())
 
         # ---------- 卡片 3：执行与进度（日志区随窗口拉伸） ----------
         card3 = ctk.CTkFrame(body, fg_color=CARD, corner_radius=12, border_width=1, border_color=LINE)
@@ -292,6 +460,8 @@ class App(ctk.CTk):
             n = DEFAULT_WORKERS
         self.workers = max(1, min(MAX_WORKERS, n))
         self.lock_label_var.set(f"并行 {self.workers} 进程 · 子进程低优先级")
+        if getattr(self, "_ui_ready", False):
+            self._save_session()
 
     # -------------------------------------------------------- 列表/日志工具
     def _append_log(self, msg):
@@ -397,6 +567,7 @@ class App(ctk.CTk):
             d = os.path.normpath(d)
             self.dest_var.set(d)
             self._append_log(f"输出文件夹：{d}")
+            self._save_session()
 
     def _is_under(self, path, folder):
         try:
@@ -451,6 +622,7 @@ class App(ctk.CTk):
         if skipped:
             self._append_log(f"已忽略 {skipped} 个重复/已包含/空文件夹")
         self._refresh_list()
+        self._save_session()
 
     def add_files(self, paths):
         added = 0
@@ -479,6 +651,7 @@ class App(ctk.CTk):
         if added:
             self._append_log(f"添加文件：{added} 个（待压缩 {comp} 个 · 原样复制 {cp} 个）")
         self._refresh_list()
+        self._save_session()
 
     def _remove_source(self, idx):
         if self.running or idx < 0 or idx >= len(self.sources):
@@ -487,6 +660,7 @@ class App(ctk.CTk):
         self._source_keys.discard(os.path.normcase(s["path"]))
         self._append_log(f"移除：{s['path']}")
         self._refresh_list()
+        self._save_session()
 
     def _clear_sources(self):
         if self.running:
@@ -495,6 +669,7 @@ class App(ctk.CTk):
         self._source_keys.clear()
         self._refresh_list()
         self._append_log("已清空列表")
+        self._save_session()
 
     # ------------------------------------------------------------- 构建任务
     def build_tasks(self, args, dest):
@@ -572,6 +747,92 @@ class App(ctk.CTk):
         tasks.sort(key=_sz)
         return copies, tasks
 
+    # ------------------------------------------------------------ 进度保存
+    def _restore_session(self, saved):
+        """启动时恢复上次任务（来源列表、输出目录、进度提示），不重新扫描文件。"""
+        restored = 0
+        missing = 0
+        for s in (saved.get("sources") or []):
+            if not isinstance(s, dict) or not s.get("path"):
+                continue
+            p = s["path"]
+            kind = s.get("kind", "folder")
+            try:
+                if kind == "folder" and not os.path.isdir(p):
+                    missing += 1
+                    continue
+                if kind == "file" and not os.path.isfile(p):
+                    missing += 1
+                    continue
+                entry = {"path": p, "kind": kind, "n_files": int(s.get("n_files", 0)),
+                         "copy_files": int(s.get("copy_files", 0)), "bytes": int(s.get("bytes", 0))}
+            except Exception:  # noqa
+                missing += 1
+                continue
+            key = os.path.normcase(p)
+            if key in self._source_keys:
+                continue
+            self.sources.append(entry)
+            self._source_keys.add(key)
+            restored += 1
+        saved_dest = saved.get("dest") if isinstance(saved.get("dest"), str) else ""
+        if saved_dest:
+            self.dest_var.set(saved_dest)
+        if restored:
+            self._refresh_list()
+        if restored or saved_dest:
+            msg = f"已恢复上次任务：{len(self.sources)} 项来源"
+            if saved_dest:
+                msg += f" → {saved_dest}"
+            if missing:
+                msg += f"（{missing} 项路径已不存在，已忽略）"
+            self._append_log(msg)
+        lr = saved.get("last_run") if isinstance(saved.get("last_run"), dict) else None
+        if lr and lr.get("all_total"):
+            st = lr.get("status", "")
+            st_cn = {"completed": "已完成", "cancelled": "上次已取消", "running": "上次运行中断"}.get(st, st or "已保存")
+            self.status_var.set(f"已恢复上次任务：{st_cn} {lr.get('processed', 0)} / {lr.get('all_total', 0)}，点「开始压缩」继续")
+            self.detail_var.set("进度已保存，再次开始会直接跳过已完成的输出与已判定未变小的文件")
+
+    def _save_session(self):
+        if not getattr(self, "_ui_ready", False):
+            return
+        dest_str = self.dest_var.get().strip().strip('"')
+        dest_norm, paths = job_identity(dest_str, self.sources)
+        with self._state_lock:
+            job = self._job if isinstance(self._job, dict) else {}
+            if not (dest_norm and paths and job.get("dest") == dest_norm and job.get("source_paths") == paths):
+                job = {"dest": dest_norm, "source_paths": paths, "skipped_larger": {}}
+                self._job = job
+                self._last_run = None
+            data = {"version": STATE_VERSION, "saved_at": time.time(),
+                    "sources": [dict(s) for s in self.sources],
+                    "dest": dest_str, "workers": self.workers,
+                    "job": job, "last_run": getattr(self, "_last_run", None)}
+            save_state(data)
+
+    def _save_run_progress(self, job, last_run):
+        """工作线程保存任务进度（含上次未变小记录）；节流由调用方控制。"""
+        with self._state_lock:
+            self._job = job
+            self._last_run = last_run
+            data = {"version": STATE_VERSION, "saved_at": time.time(),
+                    "sources": getattr(self, "_run_sources", [dict(s) for s in self.sources]),
+                    "dest": getattr(self, "_run_dest", self.dest_var.get()),
+                    "workers": getattr(self, "_run_workers", self.workers),
+                    "job": job, "last_run": last_run}
+            save_state(data)
+
+    def _ui_checking(self, checked, total):
+        if not self.running or not total:
+            return
+        self.status_var.set(f"正在核对已有进度 {checked} / {total}…")
+        self.detail_var.set("已完成的输出与上次判定未变小的文件会直接跳过，不会重新压缩")
+        try:
+            self.progress.set(min(0.999, checked / total))
+        except Exception:  # noqa
+            pass
+
     # --------------------------------------------------------------- 主流程
     def _on_primary(self):
         if self.running:
@@ -613,12 +874,18 @@ class App(ctk.CTk):
         self.status_var.set("正在扫描待处理文件…")
         self.detail_var.set("")
         self._append_log(f"开始：{len(self.sources)} 项来源 → {dest}（并行 {self.workers} 进程）")
+        self._save_session()
+        self._run_sources = [dict(s) for s in self.sources]
+        self._run_dest = self.dest_var.get().strip().strip('"')
+        self._run_workers = self.workers
+        job_now = self._job if isinstance(self._job, dict) else {}
+        prev_skips = dict(job_now.get("skipped_larger") or {}) if job_now.get("dest") == norm_key(dest) else {}
         args = SimpleNamespace(
             cwebp=cwebp, gif2webp=gif2webp, dry_run=False, overwrite=True, keep_icc=False, no_sharp_yuv=False,
             jpg_quality=82, png_quality=85, effort=6, nl_level=60, nl_ratio=0.30,
             gif_mode="lossless", gif_quality=82, avif_quality=60, keep_larger=False, replace=False,
         )
-        threading.Thread(target=self._worker, args=(args, dest, self.workers), daemon=True).start()
+        threading.Thread(target=self._worker, args=(args, dest, self.workers, prev_skips), daemon=True).start()
 
     def _ui_progress(self, snap):
         self.progress.set(snap["frac"])
@@ -635,46 +902,29 @@ class App(ctk.CTk):
         self.status_var.set(line1)
         self.detail_var.set(line2)
 
-    def _worker(self, args, dest, workers):
+    def _worker(self, args, dest, workers, prev_skips=None):
         t_start = time.time()
         try:
             copies, tasks = self.build_tasks(args, dest)
         except Exception as e:  # noqa
             self.after(0, self._finish, {"fatal": str(e)})
             return
-        # ---------- 断点续传：跳过输出目录里已存在且完整的输出 ----------
-        def _up_to_date(before, after):
-            try:
-                return os.path.getmtime(after) >= os.path.getmtime(before) - 1
-            except OSError:
-                return False
 
-        done_comp = 0
-        done_copy = 0
-        rem_tasks = []
-        for t in tasks:
-            _, src_f, dst_f, _ = t
-            try:
-                if (os.path.isfile(dst_f) and os.path.getsize(dst_f) > 0
-                        and _up_to_date(src_f, dst_f) and core.is_webp_file(dst_f)):
-                    done_comp += 1
-                    continue
-            except OSError:
-                pass
-            rem_tasks.append(t)
-        rem_copies = []
-        for t in copies:
-            _, src_f, dst_f = t
-            try:
-                if (os.path.isfile(dst_f) and os.path.getsize(dst_f) == os.path.getsize(src_f)
-                        and _up_to_date(src_f, dst_f)):
-                    done_copy += 1
-                    continue
-            except OSError:
-                pass
-            rem_copies.append(t)
+        job_data = {"dest": norm_key(dest),
+                    "source_paths": [norm_key(s["path"]) for s in getattr(self, "_run_sources", self.sources)],
+                    "skipped_larger": dict(prev_skips or {})}
+        self._job = job_data
+
+        # ---------- 断点续传：并行核对已完成输出 / 上次判定未变小项 ----------
+        rem_tasks, rem_copies, st_pf = prefilter_resume(
+            tasks, copies, job_data["skipped_larger"],
+            progress_cb=lambda c, t: self.after(0, self._ui_checking, c, t))
         tasks, copies = rem_tasks, rem_copies
+        done_comp = st_pf["done_comp"]
+        done_copy = st_pf["done_copy"]
+        prev_skip = st_pf["prev_skip"]
         done_existing = done_comp + done_copy
+        pf_sec = time.time() - t_start
 
         # 清理上次中断遗留的隐藏临时文件（只扫本次涉及的目标目录）
         dst_dirs = {os.path.dirname(t[2]) for t in tasks} | {os.path.dirname(t[2]) for t in copies}
@@ -683,18 +933,33 @@ class App(ctk.CTk):
             self.after(0, lambda n=cleaned: self._append_log(f"已清理上次中断遗留的临时文件 {n} 个"))
 
         total = len(copies) + len(tasks)
+        all_total = done_existing + prev_skip + total
         if total == 0:
-            if done_existing:
-                self.after(0, self._finish, {"all_done": True, "done_existing": done_existing,
-                                             "done_comp": done_comp, "done_copy": done_copy})
+            last_run = {"started_at": t_start, "updated_at": time.time(),
+                        "status": "completed" if (done_existing or prev_skip) else "empty",
+                        "all_total": all_total, "processed": done_existing + prev_skip,
+                        "ok": 0, "copied": 0, "skip_larger": 0, "err": 0,
+                        "done_existing": done_existing, "prev_skip": prev_skip}
+            self._save_run_progress(job_data, last_run)
+            if done_existing or prev_skip:
+                self.after(0, self._finish, {"all_done": True, "done_existing": done_existing, "done_comp": done_comp,
+                                             "done_copy": done_copy, "prev_skip": prev_skip})
             else:
                 self.after(0, self._finish, {"fatal": "没有找到可处理的文件。"})
             return
-        if done_existing:
-            self.after(0, lambda: self._append_log(
-                f"断点续传：跳过已完成 {done_existing} 个（压缩 {done_comp} · 复制 {done_copy}），本次剩余 {total} 个，并行 {workers} 进程"))
+        if done_existing or prev_skip:
+            bits = []
+            if done_existing:
+                bits.append(f"跳过已完成 {done_existing} 个（压缩 {done_comp} · 复制 {done_copy}）")
+            if prev_skip:
+                bits.append(f"跳过上次判定未变小 {prev_skip} 张")
+            self.after(0, lambda s="，".join(bits): self._append_log(
+                f"断点续传：{s}，本次剩余 {total} 个，并行 {workers} 进程（核对耗时 {pf_sec:.1f}s）"))
         else:
-            self.after(0, lambda: self._append_log(f"待处理 {total} 个文件（待压缩 {len(tasks)} · 原样复制 {len(copies)}），并行 {workers} 进程"))
+            self.after(0, lambda: self._append_log(
+                f"待处理 {total} 个文件（待压缩 {len(tasks)} · 原样复制 {len(copies)}），并行 {workers} 进程（核对耗时 {pf_sec:.1f}s）"))
+        self.after(0, lambda: self.progress.set(0))
+
         done = ok = skip_larger = err = copied = 0
         copied_bytes = 0
         ok_src_bytes = 0
@@ -703,6 +968,21 @@ class App(ctk.CTk):
         modes = {}
         errors = []
         cancelled = False
+        last_flush = [0.0]
+
+        def make_last_run(status):
+            return {"started_at": t_start, "updated_at": time.time(), "status": status,
+                    "all_total": all_total,
+                    "processed": done_existing + prev_skip + ok + copied + skip_larger + err,
+                    "ok": ok, "copied": copied, "skip_larger": skip_larger, "err": err,
+                    "done_existing": done_existing, "prev_skip": prev_skip}
+
+        def flush_progress(status="running", force=False):
+            now = time.time()
+            if not force and now - last_flush[0] < 3.0:
+                return
+            last_flush[0] = now
+            self._save_run_progress(job_data, make_last_run(status))
 
         # ---------- 阶段 1：原样复制（非压缩格式） ----------
         if copies:
@@ -739,6 +1019,7 @@ class App(ctk.CTk):
                             err += 1
                             errors.append({"src": rec["src"], "err": rec["err"]})
                         done += 1
+                        flush_progress()
                         now = time.time()
                         if now - self._last_ui >= 0.08 or done == total:
                             self._last_ui = now
@@ -787,6 +1068,9 @@ class App(ctk.CTk):
                             done += 1
                             continue
                         st = rec["status"]
+                        dst_norm = norm_key(rec["dst"]) if rec.get("dst") else ""
+                        if dst_norm:
+                            job_data["skipped_larger"].pop(dst_norm, None)
                         if st == "ok":
                             ok += 1
                             out_bytes += rec["out_bytes"]
@@ -799,7 +1083,14 @@ class App(ctk.CTk):
                                 errors.append({"src": rec["src"], "err": rec["err"]})
                         else:
                             skip_larger += 1
+                            if st == "skip-larger" and dst_norm:
+                                try:
+                                    ss = os.stat(rec["src"])
+                                    job_data["skipped_larger"][dst_norm] = [int(ss.st_size), round(ss.st_mtime, 3)]
+                                except OSError:
+                                    pass
                         done += 1
+                        flush_progress()
                         now = time.time()
                         if now - self._last_ui >= 0.08 or done == total:
                             self._last_ui = now
@@ -813,10 +1104,12 @@ class App(ctk.CTk):
             cancelled = True
 
         elapsed = time.time() - t_start
+        flush_progress("cancelled" if cancelled else "completed", force=True)
         result = {"total": total, "ok": ok, "copied": copied, "copied_bytes": copied_bytes, "skip_larger": skip_larger, "err": err,
                   "errors": errors[:8], "elapsed": elapsed, "out_bytes": out_bytes, "ok_src_bytes": ok_src_bytes,
                   "ok_out_bytes": ok_out_bytes, "modes": modes, "cancelled": cancelled,
-                  "done_existing": done_existing, "done_comp": done_comp, "done_copy": done_copy}
+                  "done_existing": done_existing, "done_comp": done_comp, "done_copy": done_copy,
+                  "prev_skip": prev_skip, "all_total": all_total}
         self.after(0, self._finish, result)
 
     def _finish(self, res):
@@ -830,10 +1123,20 @@ class App(ctk.CTk):
             return
         if res.get("all_done"):
             de = res["done_existing"]
+            ps = res.get("prev_skip", 0)
             self.progress.set(1.0)
-            self.status_var.set(f"全部已完成：{de} 个输出已存在（断点续传），无需重新处理")
-            self.detail_var.set("如需强制重压，可清空输出文件夹后重试")
-            self._append_log(f"断点续传：全部 {de} 个已完成（压缩 {res['done_comp']} · 原样复制 {res['done_copy']}），无需重新处理")
+            if de and ps:
+                self.status_var.set(f"全部已完成：{de} 个输出已存在，另 {ps} 张上次判定未变小（断点续传）")
+            elif de:
+                self.status_var.set(f"全部已完成：{de} 个输出已存在（断点续传），无需重新处理")
+            else:
+                self.status_var.set(f"全部已处理：{ps} 张上次判定未变小（断点续传），无需重新处理")
+            self.detail_var.set("进度已保存；如需强制重压，可清空输出文件夹后重试")
+            msg = f"断点续传：已完成 {de} 个（压缩 {res['done_comp']} · 原样复制 {res['done_copy']}）"
+            if ps:
+                msg += f"，跳过上次判定未变小 {ps} 张"
+            msg += "，无需重新处理"
+            self._append_log(msg)
             if os.path.isdir(self.output_dir):
                 self.btn_open.configure(state="normal")
             return
@@ -845,8 +1148,9 @@ class App(ctk.CTk):
         total_out = res["ok_out_bytes"] + res["copied_bytes"]
         if res["cancelled"]:
             self.status_var.set(f"已取消：已完成 {ok + copied} / {total}（压缩 {ok} · 复制 {copied}）")
-            self.detail_var.set(f"输出 {human_size(res['out_bytes'])} · 用时 {fmt_secs(el)}")
+            self.detail_var.set(f"输出 {human_size(res['out_bytes'])} · 用时 {fmt_secs(el)} · 进度已保存，下次自动续传")
             self._append_log(f"已取消：压缩 {ok} · 复制 {copied} / 共 {total}，输出 {human_size(res['out_bytes'])}，用时 {fmt_secs(el)}")
+            self._append_log("进度已保存：下次打开会自动恢复任务，点「开始压缩」即可直接续传")
         else:
             pct = (1 - total_out / total_in) * 100 if total_in else 0.0
             self.progress.set(1.0)
@@ -855,8 +1159,10 @@ class App(ctk.CTk):
                 msg += f" · 原样复制 {copied} 个"
             if res.get("done_existing"):
                 msg += f" · 已存在跳过 {res['done_existing']} 个（续传）"
+            if res.get("prev_skip"):
+                msg += f" · 跳过上次未变小 {res['prev_skip']} 张（续传）"
             if res["skip_larger"]:
-                msg += f" · 跳过 {res['skip_larger']} 张（压缩后没变小）"
+                msg += f" · 跳过 {res['skip_larger']} 张（本次压缩后没变小）"
             if res["err"]:
                 msg += f" · 失败 {res['err']} 个"
             self.status_var.set(msg)
@@ -885,6 +1191,10 @@ class App(ctk.CTk):
                 return
             self.cancel_event.set()
             core.terminate_active()
+        try:
+            self._save_session()
+        except Exception:  # noqa
+            pass
         self.destroy()
 
 
