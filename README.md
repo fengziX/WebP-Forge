@@ -32,7 +32,7 @@ Add folders or files, pick an output folder, press **Start** — WebP Forge shri
 
 ## Download & use
 
-1. Download **`WebP-Forge-v1.6.exe`** from [Releases](https://github.com/fengziX/WebP-Forge/releases/latest).
+1. Download **`WebP-Forge-v1.6.1.exe`** from [Releases](https://github.com/fengziX/WebP-Forge/releases/latest).
 2. Double-click it (Windows 10/11, 64-bit). The first launch takes 1–3 seconds to unpack.
    The exe is unsigned, so SmartScreen may show *"Windows protected your PC"* → **More info → Run anyway**.
 3. Add folders/files → choose an output folder → **Start**.
@@ -101,6 +101,7 @@ LICENSE                 MIT
 
 ## Notes & limitations
 
+- If an external drive is disconnected or a saved source path is missing, the app keeps the saved task, marks unavailable sources in the list, and tells you exactly which source path or which drive (`X:\`) is missing instead of showing a raw `WinError 3`.
 - Windows 10/11 x64 only; the UI text is currently Chinese.
 - EXIF orientation is not applied (metadata is stripped) — rotate photos with orientation ≠ 1 beforehand.
 - TIFF is routed through cwebp but wasn't present in the test library; 16-bit PNG / multi-page TIFF are untested.
@@ -114,7 +115,7 @@ LICENSE                 MIT
 
 ## 中文简介
 
-- 从 [Releases](https://github.com/fengziX/WebP-Forge/releases/latest) 下载 `WebP-Forge-v1.6.exe`，双击即用（Windows 10/11 64 位；首次启动约 1–3 秒解压；未签名，SmartScreen 选「更多信息 → 仍要运行」）。
+- 从 [Releases](https://github.com/fengziX/WebP-Forge/releases/latest) 下载 `WebP-Forge-v1.6.1.exe`，双击即用（Windows 10/11 64 位；首次启动约 1–3 秒解压；未签名，SmartScreen 选「更多信息 → 仍要运行」）。
 - 「添加文件夹」支持系统原生多选（Ctrl/Shift）；支持同时添加多个文件；也可直接拖入多个文件夹。
 - 固定规则：JPG/JPEG/TIFF → q82；PNG → q85（有损不划算时自动改用 near-lossless 60 取更小者）；GIF → 无损动图 WebP（保留时长与循环）；BMP → q85；其他格式（含已有 `.webp`）原样复制到输出目录。
 - 原文件永不修改；压缩后没变小则跳过；同名冲突时原文件保留原名，转换结果自动加 `(2)`。

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WebP 批量压缩工具（GUI） v1.6
+"""WebP 批量压缩工具（GUI） v1.6.1
 
 功能：添加文件夹（系统原生对话框，可多选）/ 添加文件（可多选）→ 选择输出文件夹 → 开始压缩（无预览）。
 固定压缩规则（与 convert_to_webp.py 默认值一致）：
@@ -14,6 +14,8 @@
             会话与进度自动保存到 %LOCALAPPDATA%\\WebPForge\\session.json，重开程序自动恢复
             上次的来源列表、输出目录、并行数与进度统计；上次判定“压缩后没变小”的文件也会记住，
             续传时不再重复压缩。续传核对采用并行 stat，并在界面显示核对进度。
+  v1.6.1: 磁盘未连接/路径失效时给出明确提示；自动恢复会话时保留暂不可访问的来源条目，
+          避免外接盘临时离线导致已保存的任务配置被清空。
 性能策略：并行进程数可在界面调整（1..CPU 逻辑线程，默认 CPU线程-2，上限 16）；
         所有编码子进程以“低于正常”优先级运行（BELOW_NORMAL_PRIORITY_CLASS），
         空闲时可吃满 CPU，有前台程序时自动让路，不会把整机拖死。
@@ -494,7 +496,12 @@ class App(ctk.CTk):
             row = ctk.CTkFrame(self.list_frame, fg_color="#FFFFFF", corner_radius=8, border_width=1, border_color=LINE)
             row.grid(row=i, column=0, sticky="ew", padx=4, pady=4)
             row.grid_columnconfigure(1, weight=1)
-            if s["kind"] == "folder":
+            is_missing = ((s["kind"] == "folder" and not os.path.isdir(s["path"]))
+                          or (s["kind"] == "file" and not os.path.isfile(s["path"])))
+            if is_missing:
+                badge, bgc, fgc = "不可用", "#FDF0E6", "#A2460F"
+                meta = "路径当前不可访问（磁盘未连接或已移动）· 接回磁盘后可直接续传"
+            elif s["kind"] == "folder":
                 badge, bgc, fgc = "文件夹", "#E8F1FB", "#0B4F8A"
                 meta = f'{s["n_files"]} 个压缩 · {s["copy_files"]} 个原样复制 · {human_size(s["bytes"])}'
             elif s["n_files"]:
@@ -758,17 +765,15 @@ class App(ctk.CTk):
             p = s["path"]
             kind = s.get("kind", "folder")
             try:
-                if kind == "folder" and not os.path.isdir(p):
-                    missing += 1
-                    continue
-                if kind == "file" and not os.path.isfile(p):
-                    missing += 1
-                    continue
                 entry = {"path": p, "kind": kind, "n_files": int(s.get("n_files", 0)),
                          "copy_files": int(s.get("copy_files", 0)), "bytes": int(s.get("bytes", 0))}
             except Exception:  # noqa
-                missing += 1
                 continue
+            # 路径暂不可访问也保留在列表里（外接盘未连接时不清空任务；接回后可继续，也可手动移除）
+            if kind == "folder" and not os.path.isdir(p):
+                missing += 1
+            elif kind == "file" and not os.path.isfile(p):
+                missing += 1
             key = os.path.normcase(p)
             if key in self._source_keys:
                 continue
@@ -785,10 +790,13 @@ class App(ctk.CTk):
             if saved_dest:
                 msg += f" → {saved_dest}"
             if missing:
-                msg += f"（{missing} 项路径已不存在，已忽略）"
+                msg += f"（其中 {missing} 项路径当前不可访问，可能磁盘未连接或已移动）"
             self._append_log(msg)
         lr = saved.get("last_run") if isinstance(saved.get("last_run"), dict) else None
-        if lr and lr.get("all_total"):
+        if missing:
+            self.status_var.set(f"已恢复上次任务：{len(self.sources)} 项中有 {missing} 项当前不可访问（磁盘未连接？）")
+            self.detail_var.set("请接回对应磁盘后直接点「开始压缩」续传，或移除不可用条目")
+        elif lr and lr.get("all_total"):
             st = lr.get("status", "")
             st_cn = {"completed": "已完成", "cancelled": "上次已取消", "running": "上次运行中断"}.get(st, st or "已保存")
             self.status_var.set(f"已恢复上次任务：{st_cn} {lr.get('processed', 0)} / {lr.get('all_total', 0)}，点「开始压缩」继续")
@@ -845,15 +853,43 @@ class App(ctk.CTk):
         if not self.sources:
             messagebox.showinfo("提示", "请先添加要压缩的文件夹或文件。")
             return
+        missing_src = []
+        for s in self.sources:
+            p = s["path"]
+            if (s["kind"] == "folder" and not os.path.isdir(p)) or (s["kind"] == "file" and not os.path.isfile(p)):
+                missing_src.append(p)
+        if missing_src:
+            shown = "\n".join(missing_src[:5])
+            if len(missing_src) > 5:
+                shown += f"\n…（共 {len(missing_src)} 项）"
+            msg = f"以下来源路径当前不可用（磁盘未连接或路径已改变）：\n{shown}\n\n请接回对应的磁盘/设备后重试，或移除这些条目。"
+            self.status_var.set("未开始：来源路径不可用（磁盘未连接？）")
+            self.detail_var.set("")
+            self._append_log(f"错误：{len(missing_src)} 项来源路径当前不可用（磁盘未连接？）")
+            messagebox.showerror("来源路径不可用", msg)
+            return
         dest = self.dest_var.get().strip().strip('"')
         if not dest:
             messagebox.showinfo("提示", "请先选择输出文件夹位置。")
             return
         dest = os.path.normpath(os.path.abspath(dest))
+        drive = os.path.splitdrive(dest)[0]
+        if drive:
+            root = drive + "\\"
+            if not os.path.isdir(root):
+                msg = f"输出位置所在磁盘 {root} 不存在或未连接：\n{dest}\n\n请接回该磁盘/设备后重试，或重新选择输出文件夹。"
+                self.status_var.set(f"未开始：磁盘 {root} 不存在或未连接")
+                self.detail_var.set("")
+                self._append_log(f"错误：输出位置所在磁盘 {root} 不存在或未连接")
+                messagebox.showerror("输出文件夹不可用", msg)
+                return
         try:
             os.makedirs(dest, exist_ok=True)
         except OSError as e:
-            messagebox.showerror("输出文件夹不可用", str(e))
+            msg = f"无法创建或访问输出文件夹：\n{dest}\n\n{e}"
+            self.status_var.set("未开始：输出文件夹不可用")
+            self._append_log("错误：" + msg.replace("\n", " "))
+            messagebox.showerror("输出文件夹不可用", msg)
             return
         if not os.path.isdir(dest):
             messagebox.showerror("输出文件夹不可用", "目标不是文件夹。")
