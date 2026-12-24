@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WebP 批量压缩工具（GUI） v1.6.1
+"""WebP 批量压缩工具（GUI） v1.6.2
 
 功能：添加文件夹（系统原生对话框，可多选）/ 添加文件（可多选）→ 选择输出文件夹 → 开始压缩（无预览）。
 固定压缩规则（与 convert_to_webp.py 默认值一致）：
@@ -8,14 +8,17 @@
   GIF           : gif2webp 无损 -min_size -m 4（保留时长与循环）
   BMP           : Pillow 解码为临时 PNG 后走 PNG 流程（q85）
   非支持格式（含已有 .webp 与其他任意文件）：不压缩，原样复制一份到输出目录（保持镜像结构）。
-  输出不比原文件小则自动跳过；原文件永不修改/删除。
+  输出不比原文件小则自动跳过压缩，并把原文件原样复制到输出目录（保留原文件名/扩展名）；
+  原文件永不修改/删除。这样输出目录可直接替代源目录（压缩完成后可安全删除源目录）。
   断点续传/进度保存：同一输出目录再次开始时会跳过已存在且完整的输出（按修改时间判断是否过期），
             并自动清理上次中断遗留的隐藏临时文件；已变化的源文件会重新处理。
             会话与进度自动保存到 %LOCALAPPDATA%\\WebPForge\\session.json，重开程序自动恢复
-            上次的来源列表、输出目录、并行数与进度统计；上次判定“压缩后没变小”的文件也会记住，
-            续传时不再重复压缩。续传核对采用并行 stat，并在界面显示核对进度。
+            上次的来源列表、输出目录、并行数与进度统计。续传核对采用并行 stat：压缩输出（.webp）
+            或“未变小而原样复制的原图”存在且完整时跳过，并在界面显示核对进度。
   v1.6.1: 磁盘未连接/路径失效时给出明确提示；自动恢复会话时保留暂不可访问的来源条目，
           避免外接盘临时离线导致已保存的任务配置被清空。
+  v1.6.2: 压缩后没变小的图片不再丢弃——原图原样复制到输出目录（同名同扩展名），
+          输出目录成为源目录的完整替代，可放心删除源目录。
 性能策略：并行进程数可在界面调整（1..CPU 逻辑线程，默认 CPU线程-2，上限 16）；
         所有编码子进程以“低于正常”优先级运行（BELOW_NORMAL_PRIORITY_CLASS），
         空闲时可吃满 CPU，有前台程序时自动让路，不会把整机拖死。
@@ -165,16 +168,16 @@ def job_identity(dest, sources):
     return dest_norm, paths
 
 
-def prefilter_resume(tasks, copies, prev_skips, progress_cb=None, threads=None):
+def prefilter_resume(tasks, copies, fallback_map, progress_cb=None, threads=None):
     """续传预检查（并行 stat）：返回 (rem_tasks, rem_copies, stats)。
 
-    stats: done_comp / done_copy / prev_skip / checked / total
-    prev_skips: {norm_key(dst): [src_size, src_mtime]} —— 上次压缩后未变小而跳过的记录。
+    stats: done_comp / done_copy / done_orig / checked / total
+    fallback_map: {normcase(dst_webp): 原图回退副本路径} —— 压缩后没变小时原图被复制到的位置。
     """
     if threads is None:
         threads = min(16, max(4, os.cpu_count() or 4))
-    prev_skips = prev_skips or {}
-    stats = {"done_comp": 0, "done_copy": 0, "prev_skip": 0, "checked": 0, "total": len(tasks) + len(copies)}
+    fallback_map = fallback_map or {}
+    stats = {"done_comp": 0, "done_copy": 0, "done_orig": 0, "checked": 0, "total": len(tasks) + len(copies)}
     rem_tasks = []
     rem_copies = []
     if not tasks and not copies:
@@ -185,22 +188,26 @@ def prefilter_resume(tasks, copies, prev_skips, progress_cb=None, threads=None):
         try:
             sd = os.stat(dst_f)
         except OSError:
-            rec = prev_skips.get(norm_key(dst_f))
-            if rec:
-                try:
-                    ss = os.stat(src_f)
-                    if int(rec[0]) == ss.st_size and abs(float(rec[1]) - ss.st_mtime) <= 1.0:
-                        return t, "prev_skip"
-                except OSError:
-                    pass
+            sd = None
+        if sd is not None:
+            try:
+                ss = os.stat(src_f)
+            except OSError:
+                return t, "todo"
+            if (stat.S_ISREG(sd.st_mode) and sd.st_size > 0
+                    and sd.st_mtime >= ss.st_mtime - 1 and core.is_webp_file(dst_f)):
+                return t, "done_comp"
             return t, "todo"
-        try:
-            ss = os.stat(src_f)
-        except OSError:
-            return t, "todo"
-        if (stat.S_ISREG(sd.st_mode) and sd.st_size > 0
-                and sd.st_mtime >= ss.st_mtime - 1 and core.is_webp_file(dst_f)):
-            return t, "done_comp"
+        # 没有 .webp：检查是否上次压缩没变小、原图已原样复制到输出目录
+        orig_f = fallback_map.get(os.path.normcase(dst_f))
+        if orig_f:
+            try:
+                so = os.stat(orig_f)
+                ss = os.stat(src_f)
+                if stat.S_ISREG(so.st_mode) and so.st_size == ss.st_size and so.st_mtime >= ss.st_mtime - 1:
+                    return t, "done_orig"
+            except OSError:
+                pass
         return t, "todo"
 
     def check_copy(t):
@@ -680,9 +687,14 @@ class App(ctk.CTk):
 
     # ------------------------------------------------------------- 构建任务
     def build_tasks(self, args, dest):
-        """返回 (copies, compress_tasks)。copies: [(idx, src, dst)]；compress_tasks: [(idx, src, dst, args)]。"""
+        """返回 (copies, compress_tasks, fallback_map)。
+
+        copies: [(idx, src, dst)]；compress_tasks: [(idx, src, dst, args)]；
+        fallback_map: {normcase(dst_webp): 原图回退副本路径}（压缩后没变小时把原图原样复制到这里）。
+        """
         copies = []
         tasks = []
+        fallbacks = {}
         c_idx = 0
         t_idx = 0
 
@@ -727,18 +739,22 @@ class App(ctk.CTk):
                             used_paths.add(os.path.normcase(dst))
                             c_idx += 1
                             copies.append((c_idx, full, dst))
-                # 第二遍：支持格式压缩为 .webp，避开已复制的同名文件
+                # 第二遍：支持格式压缩为 .webp，避开已复制的同名文件；同时预留原图回退副本路径
                 for full, rel in entries:
                     ext = os.path.splitext(full)[1].lower()
                     if ext in core.SRC_EXTS:
+                        orig_dst = unique_dst(os.path.join(out_base, rel), used_paths)
                         cand = os.path.join(out_base, os.path.splitext(rel)[0] + ".webp")
                         dst = unique_dst(cand, used_paths)
+                        fallbacks[os.path.normcase(dst)] = orig_dst
                         t_idx += 1
                         tasks.append((t_idx, full, dst, args))
             else:
                 if s["n_files"]:
+                    orig_dst = unique_dst(os.path.join(dest, os.path.basename(s["path"])), used_paths)
                     stem = os.path.splitext(os.path.basename(s["path"]))[0]
                     dst = unique_dst(os.path.join(dest, stem + ".webp"), used_paths)
+                    fallbacks[os.path.normcase(dst)] = orig_dst
                     t_idx += 1
                     tasks.append((t_idx, s["path"], dst, args))
                 else:
@@ -752,7 +768,7 @@ class App(ctk.CTk):
             except OSError:
                 return 0
         tasks.sort(key=_sz)
-        return copies, tasks
+        return copies, tasks, fallbacks
 
     # ------------------------------------------------------------ 进度保存
     def _restore_session(self, saved):
@@ -914,14 +930,12 @@ class App(ctk.CTk):
         self._run_sources = [dict(s) for s in self.sources]
         self._run_dest = self.dest_var.get().strip().strip('"')
         self._run_workers = self.workers
-        job_now = self._job if isinstance(self._job, dict) else {}
-        prev_skips = dict(job_now.get("skipped_larger") or {}) if job_now.get("dest") == norm_key(dest) else {}
         args = SimpleNamespace(
             cwebp=cwebp, gif2webp=gif2webp, dry_run=False, overwrite=True, keep_icc=False, no_sharp_yuv=False,
             jpg_quality=82, png_quality=85, effort=6, nl_level=60, nl_ratio=0.30,
             gif_mode="lossless", gif_quality=82, avif_quality=60, keep_larger=False, replace=False,
         )
-        threading.Thread(target=self._worker, args=(args, dest, self.workers, prev_skips), daemon=True).start()
+        threading.Thread(target=self._worker, args=(args, dest, self.workers), daemon=True).start()
 
     def _ui_progress(self, snap):
         self.progress.set(snap["frac"])
@@ -930,7 +944,7 @@ class App(ctk.CTk):
         rate = snap["done"] / el
         if snap["phase"] == "copy":
             line1 = f"正在复制未压缩格式文件 {snap['done']} / {snap['total']}：{snap['current']}"
-        line2 = (f"压缩成功 {snap['ok']} · 原样复制 {snap['copied']} · 跳过 {snap['skip']} · 失败 {snap['err']} · {rate:.1f} 文件/s · "
+        line2 = (f"压缩成功 {snap['ok']} · 原样复制 {snap['copied']} · 未变小存原图 {snap['skip']} · 失败 {snap['err']} · {rate:.1f} 文件/s · "
                  f"{human_size(snap['src_bytes'] / el)}/s · 已用 {fmt_secs(el)}")
         if snap["done"] > 0:
             eta = (snap["total"] - snap["done"]) / max(rate, 1e-9)
@@ -938,28 +952,28 @@ class App(ctk.CTk):
         self.status_var.set(line1)
         self.detail_var.set(line2)
 
-    def _worker(self, args, dest, workers, prev_skips=None):
+    def _worker(self, args, dest, workers):
         t_start = time.time()
         try:
-            copies, tasks = self.build_tasks(args, dest)
+            copies, tasks, fallbacks = self.build_tasks(args, dest)
         except Exception as e:  # noqa
             self.after(0, self._finish, {"fatal": str(e)})
             return
 
         job_data = {"dest": norm_key(dest),
                     "source_paths": [norm_key(s["path"]) for s in getattr(self, "_run_sources", self.sources)],
-                    "skipped_larger": dict(prev_skips or {})}
+                    "skipped_larger": {}}
         self._job = job_data
 
-        # ---------- 断点续传：并行核对已完成输出 / 上次判定未变小项 ----------
+        # ---------- 断点续传：并行核对已完成输出（.webp 或未变小原图副本） ----------
         rem_tasks, rem_copies, st_pf = prefilter_resume(
-            tasks, copies, job_data["skipped_larger"],
+            tasks, copies, fallbacks,
             progress_cb=lambda c, t: self.after(0, self._ui_checking, c, t))
         tasks, copies = rem_tasks, rem_copies
         done_comp = st_pf["done_comp"]
         done_copy = st_pf["done_copy"]
-        prev_skip = st_pf["prev_skip"]
-        done_existing = done_comp + done_copy
+        done_orig = st_pf["done_orig"]
+        done_existing = done_comp + done_copy + done_orig
         pf_sec = time.time() - t_start
 
         # 清理上次中断遗留的隐藏临时文件（只扫本次涉及的目标目录）
@@ -969,28 +983,24 @@ class App(ctk.CTk):
             self.after(0, lambda n=cleaned: self._append_log(f"已清理上次中断遗留的临时文件 {n} 个"))
 
         total = len(copies) + len(tasks)
-        all_total = done_existing + prev_skip + total
+        all_total = done_existing + total
         if total == 0:
             last_run = {"started_at": t_start, "updated_at": time.time(),
-                        "status": "completed" if (done_existing or prev_skip) else "empty",
-                        "all_total": all_total, "processed": done_existing + prev_skip,
+                        "status": "completed" if done_existing else "empty",
+                        "all_total": all_total, "processed": done_existing,
                         "ok": 0, "copied": 0, "skip_larger": 0, "err": 0,
-                        "done_existing": done_existing, "prev_skip": prev_skip}
+                        "done_existing": done_existing, "done_comp": done_comp,
+                        "done_copy": done_copy, "done_orig": done_orig}
             self._save_run_progress(job_data, last_run)
-            if done_existing or prev_skip:
+            if done_existing:
                 self.after(0, self._finish, {"all_done": True, "done_existing": done_existing, "done_comp": done_comp,
-                                             "done_copy": done_copy, "prev_skip": prev_skip})
+                                             "done_copy": done_copy, "done_orig": done_orig})
             else:
                 self.after(0, self._finish, {"fatal": "没有找到可处理的文件。"})
             return
-        if done_existing or prev_skip:
-            bits = []
-            if done_existing:
-                bits.append(f"跳过已完成 {done_existing} 个（压缩 {done_comp} · 复制 {done_copy}）")
-            if prev_skip:
-                bits.append(f"跳过上次判定未变小 {prev_skip} 张")
-            self.after(0, lambda s="，".join(bits): self._append_log(
-                f"断点续传：{s}，本次剩余 {total} 个，并行 {workers} 进程（核对耗时 {pf_sec:.1f}s）"))
+        if done_existing:
+            self.after(0, lambda de=done_existing, dc=done_comp, dcp=done_copy, do=done_orig: self._append_log(
+                f"断点续传：跳过已完成 {de} 个（压缩 {dc} · 原样复制 {dcp} · 未变小原图 {do}），本次剩余 {total} 个，并行 {workers} 进程（核对耗时 {pf_sec:.1f}s）"))
         else:
             self.after(0, lambda: self._append_log(
                 f"待处理 {total} 个文件（待压缩 {len(tasks)} · 原样复制 {len(copies)}），并行 {workers} 进程（核对耗时 {pf_sec:.1f}s）"))
@@ -998,6 +1008,7 @@ class App(ctk.CTk):
 
         done = ok = skip_larger = err = copied = 0
         copied_bytes = 0
+        skip_bytes = 0
         ok_src_bytes = 0
         ok_out_bytes = 0
         out_bytes = 0
@@ -1009,9 +1020,10 @@ class App(ctk.CTk):
         def make_last_run(status):
             return {"started_at": t_start, "updated_at": time.time(), "status": status,
                     "all_total": all_total,
-                    "processed": done_existing + prev_skip + ok + copied + skip_larger + err,
+                    "processed": done_existing + ok + copied + skip_larger + err,
                     "ok": ok, "copied": copied, "skip_larger": skip_larger, "err": err,
-                    "done_existing": done_existing, "prev_skip": prev_skip}
+                    "done_existing": done_existing, "done_comp": done_comp,
+                    "done_copy": done_copy, "done_orig": done_orig}
 
         def flush_progress(status="running", force=False):
             now = time.time()
@@ -1061,7 +1073,7 @@ class App(ctk.CTk):
                             self._last_ui = now
                             snap = {"done": done, "total": total, "ok": ok, "copied": copied, "skip": skip_larger, "err": err,
                                     "current": os.path.basename(rec.get("src", "")), "elapsed": now - t_start,
-                                    "frac": min(1.0, done / max(total, 1)), "src_bytes": ok_src_bytes + copied_bytes, "phase": "copy"}
+                                    "frac": min(1.0, done / max(total, 1)), "src_bytes": ok_src_bytes + copied_bytes + skip_bytes, "phase": "copy"}
                             self.after(0, self._ui_progress, snap)
                         if self.cancel_event.is_set():
                             cancelled = True
@@ -1104,9 +1116,6 @@ class App(ctk.CTk):
                             done += 1
                             continue
                         st = rec["status"]
-                        dst_norm = norm_key(rec["dst"]) if rec.get("dst") else ""
-                        if dst_norm:
-                            job_data["skipped_larger"].pop(dst_norm, None)
                         if st == "ok":
                             ok += 1
                             out_bytes += rec["out_bytes"]
@@ -1118,13 +1127,21 @@ class App(ctk.CTk):
                                 err += 1
                                 errors.append({"src": rec["src"], "err": rec["err"]})
                         else:
-                            skip_larger += 1
-                            if st == "skip-larger" and dst_norm:
-                                try:
-                                    ss = os.stat(rec["src"])
-                                    job_data["skipped_larger"][dst_norm] = [int(ss.st_size), round(ss.st_mtime, 3)]
-                                except OSError:
-                                    pass
+                            # 压缩后没变小（skip-larger 等）：把原图原样复制到输出目录，保证输出完整
+                            orig_dst = fallbacks.get(os.path.normcase(rec["dst"])) if rec.get("dst") else None
+                            if orig_dst:
+                                crec = copy_one((0, rec["src"], orig_dst))
+                                if crec["status"] == "copied":
+                                    skip_larger += 1
+                                    skip_bytes += rec["src_bytes"]
+                                    out_bytes += crec["out_bytes"]
+                                    modes["orig-copy"] = modes.get("orig-copy", 0) + 1
+                                elif not cancelled:
+                                    err += 1
+                                    errors.append({"src": rec["src"], "err": "原图复制失败: " + str(crec.get("err", ""))[:120]})
+                            else:
+                                skip_larger += 1
+                                skip_bytes += rec["src_bytes"]
                         done += 1
                         flush_progress()
                         now = time.time()
@@ -1132,7 +1149,7 @@ class App(ctk.CTk):
                             self._last_ui = now
                             snap = {"done": done, "total": total, "ok": ok, "copied": copied, "skip": skip_larger, "err": err,
                                     "current": os.path.basename(rec.get("src", "")), "elapsed": now - t_start,
-                                    "frac": min(1.0, done / max(total, 1)), "src_bytes": ok_src_bytes + copied_bytes, "phase": "compress"}
+                                    "frac": min(1.0, done / max(total, 1)), "src_bytes": ok_src_bytes + copied_bytes + skip_bytes, "phase": "compress"}
                             self.after(0, self._ui_progress, snap)
                     if not cancelled:
                         submit_more(ex)
@@ -1141,11 +1158,12 @@ class App(ctk.CTk):
 
         elapsed = time.time() - t_start
         flush_progress("cancelled" if cancelled else "completed", force=True)
-        result = {"total": total, "ok": ok, "copied": copied, "copied_bytes": copied_bytes, "skip_larger": skip_larger, "err": err,
+        result = {"total": total, "ok": ok, "copied": copied, "copied_bytes": copied_bytes, "skip_larger": skip_larger,
+                  "skip_bytes": skip_bytes, "err": err,
                   "errors": errors[:8], "elapsed": elapsed, "out_bytes": out_bytes, "ok_src_bytes": ok_src_bytes,
                   "ok_out_bytes": ok_out_bytes, "modes": modes, "cancelled": cancelled,
-                  "done_existing": done_existing, "done_comp": done_comp, "done_copy": done_copy,
-                  "prev_skip": prev_skip, "all_total": all_total}
+                  "done_existing": done_existing, "done_comp": done_comp, "done_copy": done_copy, "done_orig": done_orig,
+                  "all_total": all_total}
         self.after(0, self._finish, result)
 
     def _finish(self, res):
@@ -1159,31 +1177,26 @@ class App(ctk.CTk):
             return
         if res.get("all_done"):
             de = res["done_existing"]
-            ps = res.get("prev_skip", 0)
             self.progress.set(1.0)
-            if de and ps:
-                self.status_var.set(f"全部已完成：{de} 个输出已存在，另 {ps} 张上次判定未变小（断点续传）")
-            elif de:
-                self.status_var.set(f"全部已完成：{de} 个输出已存在（断点续传），无需重新处理")
-            else:
-                self.status_var.set(f"全部已处理：{ps} 张上次判定未变小（断点续传），无需重新处理")
+            self.status_var.set(f"全部已完成：{de} 个输出已存在（断点续传），无需重新处理")
             self.detail_var.set("进度已保存；如需强制重压，可清空输出文件夹后重试")
-            msg = f"断点续传：已完成 {de} 个（压缩 {res['done_comp']} · 原样复制 {res['done_copy']}）"
-            if ps:
-                msg += f"，跳过上次判定未变小 {ps} 张"
-            msg += "，无需重新处理"
+            msg = (f"断点续传：已完成 {de} 个（压缩 {res['done_comp']} · 原样复制 {res['done_copy']} · "
+                   f"未变小原图 {res.get('done_orig', 0)}），无需重新处理")
             self._append_log(msg)
             if os.path.isdir(self.output_dir):
                 self.btn_open.configure(state="normal")
             return
         ok = res["ok"]
         copied = res["copied"]
+        skip_larger = res["skip_larger"]
         total = res["total"]
         el = res["elapsed"]
-        total_in = res["ok_src_bytes"] + res["copied_bytes"]
-        total_out = res["ok_out_bytes"] + res["copied_bytes"]
+        skip_b = res.get("skip_bytes", 0)
+        total_in = res["ok_src_bytes"] + res["copied_bytes"] + skip_b
+        total_out = res["ok_out_bytes"] + res["copied_bytes"] + skip_b
         if res["cancelled"]:
-            self.status_var.set(f"已取消：已完成 {ok + copied} / {total}（压缩 {ok} · 复制 {copied}）")
+            extra = f" · 未变小存原图 {skip_larger}" if skip_larger else ""
+            self.status_var.set(f"已取消：已完成 {ok + copied + skip_larger} / {total}（压缩 {ok} · 复制 {copied}{extra}）")
             self.detail_var.set(f"输出 {human_size(res['out_bytes'])} · 用时 {fmt_secs(el)} · 进度已保存，下次自动续传")
             self._append_log(f"已取消：压缩 {ok} · 复制 {copied} / 共 {total}，输出 {human_size(res['out_bytes'])}，用时 {fmt_secs(el)}")
             self._append_log("进度已保存：下次打开会自动恢复任务，点「开始压缩」即可直接续传")
@@ -1193,17 +1206,15 @@ class App(ctk.CTk):
             msg = f"完成：压缩成功 {ok} 张"
             if copied:
                 msg += f" · 原样复制 {copied} 个"
+            if skip_larger:
+                msg += f" · 未变小存原图 {skip_larger} 张"
             if res.get("done_existing"):
                 msg += f" · 已存在跳过 {res['done_existing']} 个（续传）"
-            if res.get("prev_skip"):
-                msg += f" · 跳过上次未变小 {res['prev_skip']} 张（续传）"
-            if res["skip_larger"]:
-                msg += f" · 跳过 {res['skip_larger']} 张（本次压缩后没变小）"
             if res["err"]:
                 msg += f" · 失败 {res['err']} 个"
             self.status_var.set(msg)
             detail = (f"{human_size(total_in)} → {human_size(total_out)}（-{pct:.1f}%）· "
-                      f"用时 {fmt_secs(el)}（{(ok + copied) / max(el, 0.001):.1f} 文件/s）")
+                      f"用时 {fmt_secs(el)}（{(ok + copied + skip_larger) / max(el, 0.001):.1f} 文件/s）")
             self.detail_var.set(detail)
             self._append_log(msg)
             self._append_log(detail)

@@ -19,11 +19,12 @@ Add folders or files, pick an output folder, press **Start** — WebP Forge shri
   | PNG | `cwebp -q 85`; if the result is still > 30% of the original (dense screentone/noise), it also tries `-near_lossless 60` and keeps the smaller one |
   | GIF | `gif2webp` **lossless** with `-min_size`: pixel-identical, timing and loop preserved, duplicate frames merged |
   | BMP | Decoded to a temporary PNG, then the PNG preset |
-  | Anything else (incl. existing `.webp`) | Copied to the output **as-is**, byte for byte — nothing is lost |
+  | JPG / PNG / TIFF / BMP that would get **bigger** as WebP | Compressed result is discarded and the **original file is copied as-is** (same name/extension, `name (2).jpg` on collision) — the output folder stays a complete replacement for the source |
+| Anything else (incl. existing `.webp`) | Copied to the output **as-is**, byte for byte — nothing is lost |
 
-- **Safe by default** — originals are never modified or deleted; files that wouldn't get smaller are skipped; a name collision (e.g. `a.jpg` + existing `a.webp`) is resolved by naming the converted file `a (2).webp`.
+- **Safe by default** — originals are never modified or deleted; if an image wouldn't get smaller as WebP, the original is copied to the output as-is (so the output folder is a complete replacement for the source); a name collision (e.g. `a.jpg` + existing `a.webp`) is resolved by naming the converted file `a (2).webp`.
 - **Fast without freezing your PC** — parallel encoder processes (default: CPU threads − 2, adjustable 1–N in the app), all running at *below-normal* priority. Idle cores are fully used; foreground apps still win.
-- **Cancel + resume, with saved progress** — stop anytime or just close the app: finished outputs are already safely written. Your sources, destination and progress are saved automatically (`%LOCALAPPDATA%\WebPForge\session.json`); reopen the app and just press **Start** to continue. Completed outputs are verified in parallel and skipped (~9 s for 80k files on an HDD), files previously skipped because they wouldn't shrink are remembered, stale hidden temp files are cleaned up, and changed sources are reconverted.
+- **Cancel + resume, with saved progress** — stop anytime or just close the app: finished outputs are already safely written. Your sources, destination and progress are saved automatically (`%LOCALAPPDATA%\WebPForge\session.json`); reopen the app and just press **Start** to continue. Completed outputs (both `.webp` results and copied originals for images that didn't shrink) are verified in parallel and skipped (~9 s for 80k files on an HDD), stale hidden temp files are cleaned up, and changed sources are reconverted.
 - **Single-file exe, no install, no network** — everything (encoders included) is bundled in one ~32 MB executable.
 
 > Note on GPU: WebP encoding via libwebp is CPU-only; there is no GPU encoding path, so the app deliberately uses none. Performance comes from multi-process CPU parallelism.
@@ -32,7 +33,7 @@ Add folders or files, pick an output folder, press **Start** — WebP Forge shri
 
 ## Download & use
 
-1. Download **`WebP-Forge-v1.6.1.exe`** from [Releases](https://github.com/fengziX/WebP-Forge/releases/latest).
+1. Download **`WebP-Forge-v1.6.2.exe`** from [Releases](https://github.com/fengziX/WebP-Forge/releases/latest).
 2. Double-click it (Windows 10/11, 64-bit). The first launch takes 1–3 seconds to unpack.
    The exe is unsigned, so SmartScreen may show *"Windows protected your PC"* → **More info → Run anyway**.
 3. Add folders/files → choose an output folder → **Start**.
@@ -105,6 +106,7 @@ LICENSE                 MIT
 - Windows 10/11 x64 only; the UI text is currently Chinese.
 - EXIF orientation is not applied (metadata is stripped) — rotate photos with orientation ≠ 1 beforehand.
 - TIFF is routed through cwebp but wasn't present in the test library; 16-bit PNG / multi-page TIFF are untested.
+- Upgrading from v1.6.1 or earlier: re-run the same task once — for any images that didn't shrink, the original will be copied to the output folder at that time (source files must still be in place).
 - Third-party components: [libwebp](https://developers.google.com/speed/webp/) (`cwebp`, `gif2webp`; BSD-3-Clause), CustomTkinter (MIT), Pillow (HPND), PyInstaller bootloader (GPL-2.0 with bundling exception). The release exe bundles the libwebp tools; their license terms apply.
 
 ## License
@@ -115,10 +117,10 @@ LICENSE                 MIT
 
 ## 中文简介
 
-- 从 [Releases](https://github.com/fengziX/WebP-Forge/releases/latest) 下载 `WebP-Forge-v1.6.1.exe`，双击即用（Windows 10/11 64 位；首次启动约 1–3 秒解压；未签名，SmartScreen 选「更多信息 → 仍要运行」）。
+- 从 [Releases](https://github.com/fengziX/WebP-Forge/releases/latest) 下载 `WebP-Forge-v1.6.2.exe`，双击即用（Windows 10/11 64 位；首次启动约 1–3 秒解压；未签名，SmartScreen 选「更多信息 → 仍要运行」）。
 - 「添加文件夹」支持系统原生多选（Ctrl/Shift）；支持同时添加多个文件；也可直接拖入多个文件夹。
-- 固定规则：JPG/JPEG/TIFF → q82；PNG → q85（有损不划算时自动改用 near-lossless 60 取更小者）；GIF → 无损动图 WebP（保留时长与循环）；BMP → q85；其他格式（含已有 `.webp`）原样复制到输出目录。
-- 原文件永不修改；压缩后没变小则跳过；同名冲突时原文件保留原名，转换结果自动加 `(2)`。
+- 固定规则：JPG/JPEG/TIFF → q82；PNG → q85（有损不划算时自动改用 near-lossless 60 取更小者）；GIF → 无损动图 WebP（保留时长与循环）；BMP → q85；其他格式（含已有 `.webp`）原样复制到输出目录；支持的图片若压缩后反而没变小，则把原图原样复制到输出目录（保持原名/扩展名），不丢图。
+- 原文件永不修改；压缩后没变小的原图会被原样复制到输出目录（输出目录可完整替代源目录，压缩完可放心删除待压缩）；同名冲突时原文件保留原名，转换结果自动加 `(2)`。
 - 并行进程数可在界面 1–CPU 线程数之间调整（默认 CPU−2，低优先级运行，不卡前台）。
-- 「取消压缩」或关窗口都安全，进度自动保存；下次打开会自动恢复上次的来源列表、输出目录与进度，直接点「开始压缩」即可续传（已完成的输出与上次判定未变小的文件都会跳过）。
+- 「取消压缩」或关窗口都安全，进度自动保存；下次打开会自动恢复上次的来源列表、输出目录与进度，直接点「开始压缩」即可续传（已完成的 .webp 与未变小原图副本都会跳过）。
 - 想用源码运行：`pip install pillow customtkinter` → `python scripts/fetch_tools.py` → `python webp_gui.py`。
