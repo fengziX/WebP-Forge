@@ -122,3 +122,11 @@ LICENSE                 MIT
 - 并行进程数可在界面 1–CPU 线程数之间调整（默认 CPU−2，低优先级运行，不卡前台）。
 - 「取消压缩」或关窗口都安全，进度自动保存；下次打开会自动恢复上次的来源列表、输出目录与进度，直接点「开始压缩」即可续传（已完成的输出与上次判定未变小的文件都会跳过）。
 - 想用源码运行：`pip install pillow customtkinter` → `python scripts/fetch_tools.py` → `python webp_gui.py`。
+
+## Rust 重写（rust/）
+
+- `rust/` 目录为本工具的 **Rust + GPUI 重写版**（功能对照 v1.6.1：固定压缩规则、
+  断点续传、会话自动保存、低优先级多进程、原子落盘；GUI + CLI 同源）。
+- Windows 成品由 CI 在 windows runner 上构建（`.github/workflows/rust-windows.yml`）：
+  推 tag `rust-v*` 自动发 Release（exe + 官方 libwebp 编码器 zip）。
+- 本地构建与编码器获取见 `rust/README.md`。

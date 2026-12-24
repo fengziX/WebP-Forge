@@ -1,0 +1,39 @@
+name: rust-windows-build
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust-windows.yml'
+    tags:
+      - 'rust-v*'
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch official libwebp Windows encoders
+        run: python scripts/fetch_tools.py
+      - name: Build (release)
+        run: cargo build --release --manifest-path rust/Cargo.toml
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/tools | Out-Null
+          Copy-Item target/release/webp-forge.exe dist/WebP-Forge.exe
+          Copy-Item tools/cwebp.exe dist/tools/
+          Copy-Item tools/gif2webp.exe dist/tools/
+          Copy-Item rust/README.md dist/README-rust.md
+          Compress-Archive -Path dist/* -DestinationPath WebP-Forge-win-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WebP-Forge-win-x64
+          path: WebP-Forge-win-x64.zip
+      - name: Create release on tag
+        if: startsWith(github.ref, 'refs/tags/rust-v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "${{ github.ref_name }}" WebP-Forge-win-x64.zip --title "${{ github.ref_name }}" --notes "Rust rewrite Windows build (exe + official libwebp encoders)"
