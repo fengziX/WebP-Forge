@@ -9,7 +9,7 @@ pub fn thread_ident() -> u64 {
 
 #[cfg(windows)]
 pub fn thread_ident() -> u64 {
-    win::GetCurrentThreadId() as u64
+    (unsafe { win::GetCurrentThreadId() }) as u64
 }
 
 /// fork/exec 之间降低子进程优先级（Linux：nice +10）。Windows 在 spawn 后设置。
@@ -19,9 +19,7 @@ pub fn spawn_tweaks(_cmd: &mut Command) {
         use std::os::unix::process::CommandExt;
         unsafe {
             _cmd.pre_exec(|| {
-                unsafe {
-                    libc::setpriority(libc::PRIO_PROCESS, 0, 10);
-                }
+                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
                 Ok(())
             });
         }

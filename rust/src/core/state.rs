@@ -11,22 +11,27 @@ pub fn state_dir() -> PathBuf {
         }
     }
     #[cfg(windows)]
-    {
+    return {
         let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData\\Local")))
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(|p| PathBuf::from(p).join("AppData\\Local"))
+            })
             .unwrap_or_else(|| PathBuf::from("."));
-        return base.join("WebPForge");
-    }
-    #[cfg(not(windows))]
-    let base = match std::env::var_os("XDG_DATA_HOME") {
-        Some(v) if !v.is_empty() => PathBuf::from(v),
-        _ => {
-            let home = std::env::var_os("HOME").unwrap_or_default();
-            PathBuf::from(home).join(".local/share")
-        }
+        base.join("WebPForge")
     };
-    base.join("WebPForge")
+    #[cfg(not(windows))]
+    {
+        let base = match std::env::var_os("XDG_DATA_HOME") {
+            Some(v) if !v.is_empty() => PathBuf::from(v),
+            _ => {
+                let home = std::env::var_os("HOME").unwrap_or_default();
+                PathBuf::from(home).join(".local/share")
+            }
+        };
+        base.join("WebPForge")
+    }
 }
 
 pub fn state_path() -> PathBuf {
