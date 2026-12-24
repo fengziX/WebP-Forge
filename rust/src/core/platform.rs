@@ -86,7 +86,7 @@ pub fn open_folder(dir: &Path) -> std::io::Result<()> {
 mod win {
     use std::ffi::c_void;
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         pub fn OpenProcess(
             desired_access: u32,
             inherit_handle: i32,
