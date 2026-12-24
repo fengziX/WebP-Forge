@@ -23,7 +23,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/tools | Out-Null
-          Copy-Item target/release/webp-forge.exe dist/WebP-Forge.exe
+          Copy-Item rust/target/release/webp-forge.exe dist/WebP-Forge.exe
           Copy-Item tools/cwebp.exe dist/tools/
           Copy-Item tools/gif2webp.exe dist/tools/
           Copy-Item rust/README.md dist/README-rust.md
