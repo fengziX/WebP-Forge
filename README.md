@@ -11,6 +11,7 @@ Add folders or files, pick an output folder, press **Start** — WebP Forge shri
 ## Features
 
 - **Folders or files, multi-select** — pick several folders at once in the native Windows dialog (Ctrl/Shift), or select many files; folders keep their original directory structure in the output.
+- **Compressed-folder marker + run summary (v1.7.0)** — for manga/comic collections (each chapter is a folder of images), every folder in the output tree that directly contains images gets a human-readable **`已压缩.txt`** once all of its images are processed and verified. The file states completion time, WebP count, original-kept count, sizes and savings, plus an embedded machine-checkable manifest digest. On re-runs the software reads and verifies the marker against the source/output manifest (new/changed/removed source images or a tampered marker are detected and refreshed). Directories that fail or are cancelled before completion are not marked (and any stale marker from an older state is removed). A brief **`任务完成说明.txt`** summary is also written in the root of the chosen output folder at the end of every run (including all-done resume runs and cancellations).
 - **Fixed presets tuned on real data** (200-image benchmark):
 
   | Input | What happens |
@@ -33,12 +34,12 @@ Add folders or files, pick an output folder, press **Start** — WebP Forge shri
 
 ## Download & use
 
-1. Download **`WebP-Forge-v1.6.2.exe`** from [Releases](https://github.com/fengziX/WebP-Forge/releases/latest).
+1. Download **`WebP-Forge-v1.7.0.exe`** from [Releases](https://github.com/fengziX/WebP-Forge/releases/latest).
 2. Double-click it (Windows 10/11, 64-bit). The first launch takes 1–3 seconds to unpack.
    The exe is unsigned, so SmartScreen may show *"Windows protected your PC"* → **More info → Run anyway**.
 3. Add folders/files → choose an output folder → **Start**.
 
-During a run you get a progress bar, speed, ETA and a log. Press **Cancel** at any time; completed files stay valid and the next run resumes automatically.
+During a run you get a progress bar, speed, ETA and a log. Press **Cancel** at any time; completed files stay valid and the next run resumes automatically. After each run, check `任务完成说明.txt` in the output root, or look for `已压缩.txt` inside each chapter folder.
 
 ---
 
@@ -61,7 +62,7 @@ Useful options: `--jpg-quality 85`, `--png-quality 90`, `--effort 4` (faster), `
 
 ## Run from source
 
-Requires **Python 3.10+** (tested on 3.14) on Windows x64.
+Requires **Python 3.10+** (tested on 3.12/3.14) on Windows x64.
 
 ```powershell
 pip install pillow customtkinter
@@ -106,7 +107,7 @@ LICENSE                 MIT
 - Windows 10/11 x64 only; the UI text is currently Chinese.
 - EXIF orientation is not applied (metadata is stripped) — rotate photos with orientation ≠ 1 beforehand.
 - TIFF is routed through cwebp but wasn't present in the test library; 16-bit PNG / multi-page TIFF are untested.
-- Upgrading from v1.6.1 or earlier: re-run the same task once — for any images that didn't shrink, the original will be copied to the output folder at that time (source files must still be in place).
+- Upgrading from v1.6.1 or earlier: re-run the same task once — for any images that didn't shrink, the original will be copied to the output folder at that time (source files must still be in place). Upgrading from any earlier version to v1.7.0 also writes `已压缩.txt` markers for already-finished folders on the next run (no recompression needed for outputs that already pass the resume check).
 - Third-party components: [libwebp](https://developers.google.com/speed/webp/) (`cwebp`, `gif2webp`; BSD-3-Clause), CustomTkinter (MIT), Pillow (HPND), PyInstaller bootloader (GPL-2.0 with bundling exception). The release exe bundles the libwebp tools; their license terms apply.
 
 ## License
@@ -117,10 +118,11 @@ LICENSE                 MIT
 
 ## 中文简介
 
-- 从 [Releases](https://github.com/fengziX/WebP-Forge/releases/latest) 下载 `WebP-Forge-v1.6.2.exe`，双击即用（Windows 10/11 64 位；首次启动约 1–3 秒解压；未签名，SmartScreen 选「更多信息 → 仍要运行」）。
-- 「添加文件夹」支持系统原生多选（Ctrl/Shift）；支持同时添加多个文件；也可直接拖入多个文件夹。
+- 从 [Releases](https://github.com/fengziX/WebP-Forge/releases/latest) 下载 `WebP-Forge-v1.7.0.exe`，双击即用（Windows 10/11 64 位；首次启动约 1–3 秒解压；未签名，SmartScreen 选「更多信息 → 仍要运行」）。
+- 「添加文件夹」支持系统原生多选（Ctrl/Shift）；支持同时添加多个文件。
 - 固定规则：JPG/JPEG/TIFF → q82；PNG → q85（有损不划算时自动改用 near-lossless 60 取更小者）；GIF → 无损动图 WebP（保留时长与循环）；BMP → q85；其他格式（含已有 `.webp`）原样复制到输出目录；支持的图片若压缩后反而没变小，则把原图原样复制到输出目录（保持原名/扩展名），不丢图。
 - 原文件永不修改；压缩后没变小的原图会被原样复制到输出目录（输出目录可完整替代源目录，压缩完可放心删除待压缩）；同名冲突时原文件保留原名，转换结果自动加 `(2)`。
+- **v1.7.0 漫画目录标记与任务说明**：输出树中每个直接含图片的文件夹全部完成并核对后写入 `已压缩.txt`（人可读摘要 + 机器核对清单），重跑可自动核对并随源更新；每次运行结束在输出位置根目录写入 `任务完成说明.txt`。未完成或有失败的目录不写标记。
 - 并行进程数可在界面 1–CPU 线程数之间调整（默认 CPU−2，低优先级运行，不卡前台）。
 - 「取消压缩」或关窗口都安全，进度自动保存；下次打开会自动恢复上次的来源列表、输出目录与进度，直接点「开始压缩」即可续传（已完成的 .webp 与未变小原图副本都会跳过）。
 - 想用源码运行：`pip install pillow customtkinter` → `python scripts/fetch_tools.py` → `python webp_gui.py`。

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WebP 批量压缩工具（GUI） v1.6.2
+"""WebP 批量压缩工具（GUI） v1.7.0
 
 功能：添加文件夹（系统原生对话框，可多选）/ 添加文件（可多选）→ 选择输出文件夹 → 开始压缩（无预览）。
 固定压缩规则（与 convert_to_webp.py 默认值一致）：
@@ -19,11 +19,16 @@
           避免外接盘临时离线导致已保存的任务配置被清空。
   v1.6.2: 压缩后没变小的图片不再丢弃——原图原样复制到输出目录（同名同扩展名），
           输出目录成为源目录的完整替代，可放心删除源目录。
+  v1.7.0: 漫画目录完成标记与任务完成说明——输出树中每个直接含图片的文件夹全部完成
+          且无失败后，写入 UTF-8(含BOM) 的「已压缩.txt」（人可读摘要 + 文件清单指纹）；
+          重跑时软件读取标记并核对文件清单，源有增删改动则自动更新。每次任务结束在
+          输出位置根目录写入「任务完成说明.txt」。取消或未完整完成的目录不写标记。
 性能策略：并行进程数可在界面调整（1..CPU 逻辑线程，默认 CPU线程-2，上限 16）；
         所有编码子进程以“低于正常”优先级运行（BELOW_NORMAL_PRIORITY_CLASS），
         空闲时可吃满 CPU，有前台程序时自动让路，不会把整机拖死。
 """
 import concurrent.futures as cf
+import hashlib
 import json
 import os
 import re
@@ -66,6 +71,11 @@ FIXED_RULE_TEXT = "JPG q82 · PNG q85(+近无损兜底) · GIF 无损 · BMP q85
 CPU_THREADS = os.cpu_count() or 4
 DEFAULT_WORKERS = max(1, min(16, CPU_THREADS - 2))
 MAX_WORKERS = max(1, CPU_THREADS)
+APP_VERSION = "1.7.0"
+MARKER_FILENAME = "已压缩.txt"
+TASK_REPORT_FILENAME = "任务完成说明.txt"
+_MARKER_BEGIN = "[WEBPFORGE-MARKER-V1]"
+_MARKER_END = "[/WEBPFORGE-MARKER-V1]"
 
 
 def find_tool(name):
@@ -297,6 +307,272 @@ def copy_one(task):
         rec["err"] = f"copy failed: {e}"[:160]
     rec["ms"] = round((time.perf_counter() - t0) * 1000, 1)
     return rec
+
+
+def _atomic_write_utf8(path, text):
+    """原子写入 UTF-8(含 BOM) + CRLF 文本，方便 Windows 记事本直接阅读。"""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + f".part.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp, "w", encoding="utf-8-sig", newline="\r\n") as f:
+            f.write(text.replace("\r\n", "\n"))
+        os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _entries_digest(files):
+    raw = json.dumps(files, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def collect_image_groups(copies, tasks, fallbacks, folder_sources):
+    """按「输出树中直接含图片的文件夹」归组任务（按源文件所在直接目录归组）。
+
+    folder_sources: [(src_root_real, src_root_norm, out_base)] 来自本次文件夹来源的映射
+    返回 [{src_dir, out_dir, items:[(src, dst_webp, dst_orig, is_comp)]}]，仅含直接有支持图片的目录。
+    """
+    groups = {}
+    norms = sorted(folder_sources, key=lambda r: -len(r[1]))
+
+    def mapped_out_dir(src_dir):
+        s_abs = norm_key(src_dir)
+        for src_real, src_norm, out_base in norms:
+            if s_abs == src_norm or s_abs.startswith(src_norm + os.sep):
+                rel = os.path.relpath(src_dir, src_real)
+                return out_base if rel == "." else os.path.join(out_base, rel)
+        return None
+
+    for _, src, dst, _ in tasks:
+        out_dir = mapped_out_dir(os.path.dirname(src))
+        if out_dir is None:
+            continue
+        key = norm_key(out_dir)
+        g = groups.setdefault(key, {"out_dir": out_dir, "src_dir": os.path.dirname(src), "items": []})
+        fb = fallbacks.get(os.path.normcase(dst))
+        g["items"].append((src, dst, fb, True))
+    for _, src, dst in copies:
+        out_dir = mapped_out_dir(os.path.dirname(src))
+        if out_dir is None:
+            continue
+        key = norm_key(out_dir)
+        if key not in groups:
+            continue
+        groups[key]["items"].append((src, dst, None, False))
+    return [g for g in groups.values() if any(it[3] for it in g["items"])]
+
+
+def verify_group_entries(g):
+    """核对组内每个源文件与输出文件，返回 (entries, src_bytes, out_bytes, reason)。"""
+    entries = []
+    src_sum = 0
+    out_sum = 0
+    for src, dst, fb, is_comp in g["items"]:
+        try:
+            ss = os.stat(src)
+        except OSError:
+            return [], 0, 0, "源文件不可访问"
+        if is_comp:
+            out_path = None
+            kind = None
+            if os.path.isfile(dst) and os.path.getsize(dst) > 0 and core.is_webp_file(dst):
+                out_path = dst
+                kind = "webp"
+            elif fb and os.path.isfile(fb):
+                try:
+                    if os.path.getsize(fb) == ss.st_size:
+                        out_path = fb
+                        kind = "orig"
+                except OSError:
+                    pass
+            if out_path is None:
+                return [], 0, 0, f"输出缺失或不完整: {os.path.basename(src)}"
+        else:
+            try:
+                if not os.path.isfile(dst) or os.path.getsize(dst) != ss.st_size:
+                    return [], 0, 0, f"复制文件缺失或大小不符: {os.path.basename(src)}"
+            except OSError:
+                return [], 0, 0, f"复制文件不可访问: {os.path.basename(src)}"
+            out_path = dst
+            kind = "copy"
+        oz = os.path.getsize(out_path)
+        src_sum += ss.st_size
+        out_sum += oz
+        entries.append({"s": os.path.basename(src), "d": os.path.basename(out_path), "t": kind,
+                        "z": ss.st_size, "oz": oz, "m": int(ss.st_mtime)})
+    entries.sort(key=lambda e: os.path.normcase(e["s"]))
+    return entries, src_sum, out_sum, ""
+
+
+def write_folder_marker(g, version=APP_VERSION, now=None):
+    """为核对通过的目录写/保留 已压缩.txt。返回 (status, path_or_reason)。"""
+    path = os.path.join(g["out_dir"], MARKER_FILENAME)
+    entries, src_sum, out_sum, reason = verify_group_entries(g)
+    if not entries:
+        return "invalid", reason or "目录为空"
+    digest = _entries_digest(entries)
+    existing = read_folder_marker(g["out_dir"])
+    if existing and existing.get("digest") == digest and existing.get("version") == version:
+        return "kept", path
+    n_webp = sum(1 for e in entries if e["t"] == "webp")
+    n_orig = sum(1 for e in entries if e["t"] == "orig")
+    n_copy = sum(1 for e in entries if e["t"] == "copy")
+    n_img = n_webp + n_orig
+    pct = (1 - out_sum / src_sum) * 100 if src_sum else 0.0
+    ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now or time.time()))
+    payload = {
+        "kind": "webp-forge-compressed-folder", "version": version,
+        "completed_at": ts, "digest": digest, "files": entries,
+    }
+    name = os.path.basename(g["out_dir"].rstrip("\\/")) or g["out_dir"]
+    text = (
+        f"已压缩 — {name}\n"
+        "================================================\n"
+        f"状态：已压缩完成（本目录 {n_img} 张图片已全部处理并核对通过）\n"
+        f"完成时间：{ts}\n"
+        f"生成工具：WebP Forge v{version}\n"
+        f"图片统计：转 WebP {n_webp} 张"
+        + (f" · 未变小保留原图 {n_orig} 张" if n_orig else "")
+        + (f" · 其他文件原样复制 {n_copy} 个" if n_copy else "") + "\n"
+        f"目录体积：{human_size(src_sum)} → {human_size(out_sum)}（节省 {pct:.1f}%）\n"
+        "说明：本文件由软件自动生成。看到本文件且内容未被改动，即表示本文件夹图片已全部完成转换；\n"
+        "      软件重跑时会读取下方数据块核对文件清单与大小，源图片有增删改动会自动更新。\n\n"
+        f"{_MARKER_BEGIN}\n"
+        + json.dumps(payload, ensure_ascii=False, indent=2)
+        + f"\n{_MARKER_END}\n"
+    )
+    try:
+        _atomic_write_utf8(path, text)
+    except OSError as e:
+        return "invalid", f"标记写入失败: {e}"
+    return ("refreshed" if existing else "written"), path
+
+
+def read_folder_marker(out_dir):
+    path = os.path.join(out_dir, MARKER_FILENAME)
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            text = f.read()
+        a = text.index(_MARKER_BEGIN) + len(_MARKER_BEGIN)
+        b = text.index(_MARKER_END, a)
+        data = json.loads(text[a:b].strip())
+        if (not isinstance(data, dict) or data.get("kind") != "webp-forge-compressed-folder"
+                or not isinstance(data.get("files"), list)):
+            return None
+        if _entries_digest(data["files"]) != data.get("digest"):
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def check_folder_marker(out_dir, g=None):
+    """读取并核对 已压缩.txt；传入 g 时额外比对当前源清单与输出文件是否一致。"""
+    data = read_folder_marker(out_dir)
+    if not data:
+        return False, "标记不存在或格式/校验值损坏"
+    if g is not None:
+        entries, _, _, reason = verify_group_entries(g)
+        if not entries:
+            return False, reason
+        old = [(os.path.normcase(e["s"]), e["z"], int(e["m"]), e["d"], e["t"]) for e in data["files"]]
+        cur = [(os.path.normcase(e["s"]), e["z"], int(e["m"]), e["d"], e["t"]) for e in entries]
+        if old != cur:
+            return False, "标记清单与当前源文件或输出不一致（源有增删/改动或输出变动）"
+    return True, data
+
+
+def build_task_report(dest, run_sources, result, group_results):
+    """生成输出根目录的 任务完成说明.txt 文本。"""
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    if result.get("cancelled"):
+        status = "已取消（已完整完成的目录已写标记；未完整完成的目录不写标记）"
+    elif result.get("err"):
+        status = "已完成但有失败（仅完整且无失败的目录写已压缩标记）"
+    else:
+        status = "全部完成"
+    ok = result.get("ok", 0)
+    copied = result.get("copied", 0)
+    orig = result.get("skip_larger", 0)
+    err = result.get("err", 0)
+    done_ex = result.get("done_existing", 0)
+    src_b = result.get("ok_src_bytes", 0) + result.get("copied_bytes", 0) + result.get("skip_bytes", 0)
+    out_b = result.get("ok_out_bytes", 0) + result.get("copied_bytes", 0) + result.get("skip_bytes", 0)
+    pct = (1 - out_b / src_b) * 100 if src_b else 0.0
+    n_groups = len(group_results)
+    n_ok_groups = sum(1 for r in group_results if r["ok"])
+    lines = [
+        "WebP Forge 任务完成说明",
+        "================================================",
+        f"状态：{status}",
+        f"完成时间：{ts}",
+        f"软件版本：v{APP_VERSION}",
+        f"本次用时：{fmt_secs(result.get('elapsed', 0))}",
+        f"输出位置：{dest}",
+        "来源：",
+        *[f"  - {s.get('path', '')}" for s in run_sources],
+        "",
+        "一、数量与体积",
+        f"本次处理（不含续传已跳过）：压缩成功 {ok} 张 · 原样复制 {copied} 个 · 未变小存原图 {orig} 张 · 失败 {err} 个",
+        f"断点续传跳过已完成：{done_ex} 个（压缩 {result.get('done_comp', 0)} · 原样复制 {result.get('done_copy', 0)} · 未变小原图 {result.get('done_orig', 0)}）",
+        f"本次处理部分体积：{human_size(src_b)} → {human_size(out_b)}（节省 {pct:.1f}%）",
+        "",
+        "二、漫画目录「已压缩.txt」标记核对",
+        f"含图片目录共 {n_groups} 个：标记已写入/已核对通过 {n_ok_groups} 个，未标记或未通过 {n_groups - n_ok_groups} 个。",
+        "判别方法：目录下有可正常打开、内容正常的 已压缩.txt，即代表该目录图片已整批完成。",
+    ]
+    bad_groups = [r for r in group_results if not r["ok"]]
+    if bad_groups:
+        lines.append("未标记/未通过的目录：")
+        for r in bad_groups[:30]:
+            lines.append(f"  - {r['out_dir']}（{r['reason']}）")
+        if len(bad_groups) > 30:
+            lines.append(f"  ……另有 {len(bad_groups) - 30} 个，详见软件内日志")
+    errors = result.get("errors") or []
+    if errors:
+        lines += ["", "三、错误明细（最多列出前 8 条）"]
+        lines += [f"  - {e.get('src', '')}：{e.get('err', '')}" for e in errors]
+    lines += ["", "备注：直接以单文件添加、输出在根目录的文件计入上方统计；已压缩.txt 针对文件夹中直接含图片的目录生成。"]
+    return "\n".join(lines) + "\n"
+
+
+def finalize_markers_and_report(dest, run_sources, groups, result, write_markers=True):
+    """核对各图片目录并写 已压缩.txt，再在输出根目录写 任务完成说明.txt。返回标记统计。"""
+    stats = {"groups": len(groups), "ok_groups": 0, "written": 0, "refreshed": 0, "kept": 0,
+             "verified_before": result.get("marker_verified", 0), "removed_stale": 0}
+    group_results = []
+    for g in groups:
+        # 目录内本身没有任何源文件变更、且所有输出均核对完整时才可写标记
+        marker_ok_now, _ = check_folder_marker(g["out_dir"], g)
+        st, info = write_folder_marker(g) if write_markers else ("skip", "")
+        if st in ("written", "refreshed", "kept"):
+            stats["ok_groups"] += 1
+            stats[st] += 1
+            group_results.append({"out_dir": g["out_dir"], "ok": True, "reason": st})
+        else:
+            # 目录未完整完成：若留有旧标记且已与当前源清单不符，移除过期标记以免人工误判
+            mp = os.path.join(g["out_dir"], MARKER_FILENAME)
+            if os.path.isfile(mp) and read_folder_marker(g["out_dir"]) and not marker_ok_now:
+                try:
+                    os.remove(mp)
+                    stats["removed_stale"] += 1
+                except OSError:
+                    pass
+            reason = info if st != "skip" else "本次运行被取消，目录未确认完整"
+            group_results.append({"out_dir": g["out_dir"], "ok": False, "reason": reason})
+    stats["results"] = group_results
+    try:
+        report_text = build_task_report(dest, run_sources, result, group_results)
+        report_path = os.path.join(dest, TASK_REPORT_FILENAME)
+        _atomic_write_utf8(report_path, report_text)
+        stats["report_path"] = report_path
+    except OSError as e:
+        stats["report_error"] = str(e)
+    return stats
 
 
 class App(ctk.CTk):
@@ -713,6 +989,7 @@ class App(ctk.CTk):
 
         used_dirs = set()
         used_paths = set()
+        self._folder_bases = []
         for s in self.sources:
             if s["kind"] == "folder":
                 base = os.path.basename(s["path"].rstrip("\\/")) or "root"
@@ -723,6 +1000,8 @@ class App(ctk.CTk):
                     k += 1
                 used_dirs.add(os.path.normcase(name))
                 out_base = os.path.join(dest, name)
+                self._folder_bases.append((os.path.normpath(os.path.abspath(s["path"])),
+                                           norm_key(s["path"]), out_base))
                 entries = []
                 for dp, dn, fns in os.walk(s["path"]):
                     dn[:] = [d for d in dn if d not in ("$RECYCLE.BIN", "System Volume Information")]
@@ -965,6 +1244,20 @@ class App(ctk.CTk):
                     "skipped_larger": {}}
         self._job = job_data
 
+        # ---------- 读取并核对已有「已压缩.txt」标记（源/输出未变的整目录后续直接复用核对结果） ----------
+        folder_bases = getattr(self, "_folder_bases", [])
+        groups_all = collect_image_groups(copies, tasks, fallbacks, folder_bases)
+        preverified_keys = set()
+        marker_verified = 0
+        for g in groups_all:
+            ok_m, _ = check_folder_marker(g["out_dir"], g)
+            if ok_m:
+                preverified_keys.add(norm_key(g["out_dir"]))
+                marker_verified += 1
+        if marker_verified:
+            self.after(0, lambda n=marker_verified: self._append_log(
+                f"已压缩标记核对：{n} 个漫画目录的「已压缩.txt」与当前源清单一致"))
+
         # ---------- 断点续传：并行核对已完成输出（.webp 或未变小原图副本） ----------
         rem_tasks, rem_copies, st_pf = prefilter_resume(
             tasks, copies, fallbacks,
@@ -993,8 +1286,15 @@ class App(ctk.CTk):
                         "done_copy": done_copy, "done_orig": done_orig}
             self._save_run_progress(job_data, last_run)
             if done_existing:
-                self.after(0, self._finish, {"all_done": True, "done_existing": done_existing, "done_comp": done_comp,
-                                             "done_copy": done_copy, "done_orig": done_orig})
+                result0 = {"all_done": True, "done_existing": done_existing, "done_comp": done_comp,
+                           "done_copy": done_copy, "done_orig": done_orig, "elapsed": time.time() - t_start,
+                           "err": 0, "marker_verified": marker_verified,
+                           "run_sources": getattr(self, "_run_sources", self.sources)}
+                run_sources0 = result0["run_sources"]
+                mstats = finalize_markers_and_report(dest, run_sources0, groups_all, result0, write_markers=True)
+                result0["marker_stats"] = mstats
+                result0["dest"] = dest
+                self.after(0, self._finish, result0)
             else:
                 self.after(0, self._finish, {"fatal": "没有找到可处理的文件。"})
             return
@@ -1163,7 +1463,10 @@ class App(ctk.CTk):
                   "errors": errors[:8], "elapsed": elapsed, "out_bytes": out_bytes, "ok_src_bytes": ok_src_bytes,
                   "ok_out_bytes": ok_out_bytes, "modes": modes, "cancelled": cancelled,
                   "done_existing": done_existing, "done_comp": done_comp, "done_copy": done_copy, "done_orig": done_orig,
-                  "all_total": all_total}
+                  "all_total": all_total, "marker_verified": marker_verified,
+                  "run_sources": getattr(self, "_run_sources", self.sources), "dest": dest}
+        mstats = finalize_markers_and_report(dest, result["run_sources"], groups_all, result, write_markers=True)
+        result["marker_stats"] = mstats
         self.after(0, self._finish, result)
 
     def _finish(self, res):
@@ -1183,6 +1486,8 @@ class App(ctk.CTk):
             msg = (f"断点续传：已完成 {de} 个（压缩 {res['done_comp']} · 原样复制 {res['done_copy']} · "
                    f"未变小原图 {res.get('done_orig', 0)}），无需重新处理")
             self._append_log(msg)
+            ms = res.get("marker_stats") or {}
+            self._append_log(f"目录标记：核对通过 {ms.get('ok_groups', 0)}/{ms.get('groups', 0)} 个（本次新写/更新 {ms.get('written', 0) + ms.get('refreshed', 0)} 个）；任务完成说明：{TASK_REPORT_FILENAME}")
             if os.path.isdir(self.output_dir):
                 self.btn_open.configure(state="normal")
             return
@@ -1222,6 +1527,16 @@ class App(ctk.CTk):
                 self._append_log("编码模式：" + "，".join(f"{k}×{v}" for k, v in sorted(res["modes"].items())))
             for e in res["errors"]:
                 self._append_log(f"失败：{os.path.basename(e['src'])} — {e['err']}")
+        ms = res.get("marker_stats") or {}
+        if ms:
+            self._append_log(
+                f"目录标记「{MARKER_FILENAME}」：{ms.get('ok_groups', 0)}/{ms.get('groups', 0)} 个含图片目录已标记"
+                f"（新写 {ms.get('written', 0)} · 更新 {ms.get('refreshed', 0)} · 已存在保留 {ms.get('kept', 0)}"
+                + (f" · 清理过期标记 {ms['removed_stale']}" if ms.get('removed_stale') else "") + "）")
+        if ms.get("report_path"):
+            self._append_log(f"已生成任务说明：{ms['report_path']}")
+        elif ms.get("report_error"):
+            self._append_log(f"任务说明写入失败：{ms['report_error']}")
         if os.path.isdir(self.output_dir):
             self.btn_open.configure(state="normal")
 
