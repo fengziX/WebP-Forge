@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WebP 批量压缩工具（GUI） v1.7.0
+"""WebP 批量压缩工具（GUI） v1.9.0
 
 功能：添加文件夹（系统原生对话框，可多选）/ 添加文件（可多选）→ 选择输出文件夹 → 开始压缩（无预览）。
 固定压缩规则（与 convert_to_webp.py 默认值一致）：
@@ -23,6 +23,13 @@
           且无失败后，写入 UTF-8(含BOM) 的「已压缩.txt」（人可读摘要 + 文件清单指纹）；
           重跑时软件读取标记并核对文件清单，源有增删改动则自动更新。每次任务结束在
           输出位置根目录写入「任务完成说明.txt」。取消或未完整完成的目录不写标记。
+  v1.8.0: 新增「压缩预设」下拉：默认「标准压缩」（JPG q82），可选「温和二压」
+          （JPG q88，用于以前已手动压缩过的 JPG，减少二次有损画质损失）；PNG 规则不变。
+          预设选择随会话保存，下次打开恢复上次选择；全新会话默认仍为「标准压缩」。
+  v1.9.0: 新增「输出成 CBZ」开关（默认关闭）：每个直接含图片的文件夹打成一个同名 .cbz，
+          使用 ZIP Store（仅存储、不二次压缩）模式；包内含图片结果（WebP 或未变小原图）与
+          该目录非图片文件，按文件名排序、不套子文件夹。打包并校验 CRC 通过后清理中间散图，
+          只留 .cbz 与同名的「第01话.已压缩.txt」标记；断点续传直接核对 .cbz 条目/CRC 与源清单。
 性能策略：并行进程数可在界面调整（1..CPU 逻辑线程，默认 CPU线程-2，上限 16）；
         所有编码子进程以“低于正常”优先级运行（BELOW_NORMAL_PRIORITY_CLASS），
         空闲时可吃满 CPU，有前台程序时自动让路，不会把整机拖死。
@@ -37,6 +44,7 @@ import shutil
 import sys
 import threading
 import time
+import zipfile
 from types import SimpleNamespace
 
 import customtkinter as ctk
@@ -71,7 +79,22 @@ FIXED_RULE_TEXT = "JPG q82 · PNG q85(+近无损兜底) · GIF 无损 · BMP q85
 CPU_THREADS = os.cpu_count() or 4
 DEFAULT_WORKERS = max(1, min(16, CPU_THREADS - 2))
 MAX_WORKERS = max(1, CPU_THREADS)
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.9.0"
+CBZ_MARK_SUFFIX = ".已压缩.txt"
+CBZ_BEGIN = "[WEBPFORGE-CBZ-V1]"
+CBZ_END = "[/WEBPFORGE-CBZ-V1]"
+PRESET_STANDARD = "标准压缩"
+PRESET_GENTLE = "温和二压"
+PRESET_LABELS = [PRESET_STANDARD, PRESET_GENTLE]
+PRESET_SUBTITLES = {
+    PRESET_STANDARD: "JPG q82 · PNG q85(+近无损兜底) · GIF 无损 · BMP q85 · 其他格式原样复制",
+    PRESET_GENTLE: "JPG q88（温和二次压缩，画质更稳）· PNG q85(+近无损兜底) · GIF 无损 · 其他原样复制",
+}
+PRESET_JPG_QUALITY = {PRESET_STANDARD: 82, PRESET_GENTLE: 88}
+PRESET_NOTES = {
+    PRESET_STANDARD: "标准压缩：首次或未手动压缩过的图库默认预设（JPG q82）。",
+    PRESET_GENTLE: "温和二压：专为以前已手动压缩过的 JPG 设计（JPG q88），减少二次有损画质损失，体积略大于标准压缩；对同一来源+输出重跑不会自动重压已压好的旧结果，换预设前请先确认输出目录是否需清空重压。",
+}
 MARKER_FILENAME = "已压缩.txt"
 TASK_REPORT_FILENAME = "任务完成说明.txt"
 _MARKER_BEGIN = "[WEBPFORGE-MARKER-V1]"
@@ -486,6 +509,214 @@ def check_folder_marker(out_dir, g=None):
     return True, data
 
 
+def cbz_output_paths(out_dir, dest, folder_bases):
+    """给定散图输出目录 out_dir，返回 (cbz_path, cbz_marker_path)。
+
+    保留来源文件夹在输出树中的相对层级：out_dir 下的最末一级文件夹名作为 CBZ 名。
+    """
+    mapped = None
+    o_norm = norm_key(out_dir)
+    for src_real, src_norm, out_base in folder_bases:
+        on = o_norm
+        bn = norm_key(out_base)
+        if on == bn or on.startswith(bn + os.sep):
+            mapped = os.path.join(out_base, os.path.relpath(out_dir, src_real)) if False else out_dir
+            break
+    cbz_dir = os.path.dirname(out_dir)
+    book_name = os.path.basename(out_dir.rstrip("\\/")) or "comic"
+    return os.path.join(cbz_dir, book_name + ".cbz"), os.path.join(cbz_dir, book_name + CBZ_MARK_SUFFIX)
+
+
+def source_book_manifest(items):
+    """源目录清单（与压缩结果无关），用于断点核对源是否变化。items: [(src, dst, fb, is_comp)]。"""
+    recs = []
+    for src, dst, fb, is_comp in items:
+        try:
+            ss = os.stat(src)
+        except OSError:
+            return None
+        recs.append({"s": os.path.basename(src), "z": ss.st_size, "m": int(ss.st_mtime), "c": 1 if is_comp else 0})
+    recs.sort(key=lambda e: os.path.normcase(e["s"]))
+    return recs
+
+
+def verify_cbz(cbz_path, src_manifest):
+    """核对已有 .cbz 与旁边标记：文件存在、Zip 完整(testzip CRC)、所有条目为 Store、且源清单未变。"""
+    mark_p = cbz_path[:-4] + CBZ_MARK_SUFFIX if cbz_path.lower().endswith(".cbz") else cbz_path + CBZ_MARK_SUFFIX
+    try:
+        with open(mark_p, "r", encoding="utf-8-sig") as f:
+            text = f.read()
+        a = text.index(CBZ_BEGIN) + len(CBZ_BEGIN)
+        b = text.index(CBZ_END, a)
+        meta = json.loads(text[a:b].strip())
+        if meta.get("kind") != "webp-forge-cbz-book" or not isinstance(meta.get("entries"), list):
+            return False, "标记数据块无效"
+        if _entries_digest(meta["src_manifest"]) != meta.get("src_digest"):
+            return False, "标记校验值不符"
+        if meta.get("src_digest") != _entries_digest(src_manifest or []):
+            return False, "源文件有增删或修改"
+        st_z = os.stat(cbz_path)
+        if st_z.st_size == 0:
+            return False, "CBZ 为空"
+        with zipfile.ZipFile(cbz_path, "r") as zf:
+            infos = zf.infolist()
+            if [i.filename for i in infos] != [e["arc"] for e in meta["entries"]]:
+                return False, "CBZ 条目清单与标记不符"
+            for i in infos:
+                if i.compress_type != zipfile.ZIP_STORED:
+                    return False, f"条目未使用 Store 模式: {i.filename}"
+            bad = zf.testzip()
+            if bad is not None:
+                return False, f"CRC 校验失败: {bad}"
+        return True, meta
+    except Exception as e:
+        return False, str(e)[:120]
+
+
+def pack_group_to_cbz(g, cbz_path, mark_path, work_root, version=APP_VERSION, now=None, preset=PRESET_STANDARD, jpg_quality=82):
+    """把已处理完成的散图组打包为 Store 模式 CBZ，CRC 校验通过后删除散图目录。
+
+    包内条目为 g['items'] 对应的输出文件（同名平铺，按文件名排序），不含标记文件本身。
+    返回 (ok, message, stats_dict)。
+    """
+    src_manifest = source_book_manifest(g["items"])
+    if src_manifest is None:
+        return False, "源文件在打包前不可访问", {}
+    arc_files = []
+    src_sum = out_sum = 0
+    for src, dst, fb, is_comp in g["items"]:
+        try:
+            ss = os.stat(src)
+        except OSError:
+            return False, f"源文件不可访问: {src}", {}
+        chosen = None
+        if is_comp:
+            if os.path.isfile(dst) and os.path.getsize(dst) > 0 and core.is_webp_file(dst):
+                chosen = dst
+            elif fb and os.path.isfile(fb) and os.path.getsize(fb) == ss.st_size:
+                chosen = fb
+            if chosen is None:
+                return False, f"输出缺失或不完整: {os.path.basename(src)}", {}
+        else:
+            if not os.path.isfile(dst) or os.path.getsize(dst) != ss.st_size:
+                return False, f"复制文件缺失或大小不符: {os.path.basename(src)}", {}
+            chosen = dst
+        oz = os.path.getsize(chosen)
+        arc = os.path.basename(chosen)
+        arc_files.append((arc, chosen))
+        src_sum += ss.st_size
+        out_sum += oz
+    arc_files.sort(key=lambda t: os.path.normcase(t[0]))
+    if len({os.path.normcase(a) for a, _ in arc_files}) != len(arc_files):
+        return False, "包内文件名发生冲突，无法安全平铺", {}
+
+    os.makedirs(os.path.dirname(cbz_path), exist_ok=True)
+    tmp_cbz = cbz_path + f".part.{os.getpid()}.{threading.get_ident()}"
+    entries = []
+    try:
+        with zipfile.ZipFile(tmp_cbz, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
+            for arc, full in arc_files:
+                # write with explicit ZIP_STORED per entry to be extra certain
+                zf.write(full, arcname=arc, compress_type=zipfile.ZIP_STORED)
+        with zipfile.ZipFile(tmp_cbz, "r") as zf:
+            infos = zf.infolist()
+            for info in infos:
+                if info.compress_type != zipfile.ZIP_STORED:
+                    raise RuntimeError(f"条目非 Store: {info.filename}")
+            bad = zf.testzip()
+            if bad is not None:
+                raise RuntimeError(f"CBZ CRC 校验失败: {bad}")
+            entries = [{"arc": i.filename, "z": i.file_size, "crc": f"{i.CRC:08x}"} for i in infos]
+        os.replace(tmp_cbz, cbz_path)
+    except Exception as e:
+        try:
+            if os.path.exists(tmp_cbz):
+                os.remove(tmp_cbz)
+        except OSError:
+            pass
+        return False, f"打包 CBZ 失败: {e}"[:160], {}
+    finally:
+        try:
+            if os.path.exists(tmp_cbz):
+                os.remove(tmp_cbz)
+        except OSError:
+            pass
+
+    ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now or time.time()))
+    cbz_bytes = os.path.getsize(cbz_path)
+    book_name = os.path.splitext(os.path.basename(cbz_path))[0]
+    n_img = sum(1 for it in g["items"] if it[3])
+    n_webp = sum(1 for a, _ in arc_files if a.lower().endswith(".webp"))
+    n_orig = n_img - sum(1 for a, _ in arc_files if a.lower().endswith(".webp"))
+    pct = (1 - out_sum / src_sum) * 100 if src_sum else 0.0
+    payload = {
+        "kind": "webp-forge-cbz-book", "version": version, "completed_at": ts,
+        "preset": preset, "jpg_quality": jpg_quality,
+        "src_digest": _entries_digest(src_manifest), "src_manifest": src_manifest,
+        "entries": entries,
+    }
+    mark_text = (
+        f"已压缩（CBZ） — {book_name}.cbz\n"
+        "================================================\n"
+        f"状态：已压缩并打包 CBZ 完成（Store 仅存储，本包 {n_img} 张图片已处理并 CRC 核对通过）\n"
+        f"完成时间：{ts}\n"
+        f"生成工具：WebP Forge v{version}（预设：{preset}）\n"
+        f"包内统计：WebP {n_webp} 个" + (f" · 未变小保留原图 {n_orig} 个" if n_orig else "")
+        + f" · 包内文件总数 {len(entries)} 个\n"
+        f"源目录图片与资料：{human_size(src_sum)} → 包内文件 {human_size(out_sum)}（CBZ 文件 {human_size(cbz_bytes)}）\n"
+        f"判别说明：看到本文件与同名 .cbz 同时存在，即表示该本已整本完成；CBZ 内条目均为 Store 存储模式。\n\n"
+        f"{CBZ_BEGIN}\n" + json.dumps(payload, ensure_ascii=False, indent=2) + f"\n{CBZ_END}\n"
+    )
+    _atomic_write_utf8(mark_path, mark_text)
+
+    # 校验通过并写标记后，清理中间散图目录（只清理属于本组的 out_dir 内的生成物）
+    cleanup_warn = ""
+    out_dir = g["out_dir"]
+    try:
+        expected_names = {os.path.basename(p) for _, p in arc_files}
+        for fn in os.listdir(out_dir):
+            fp = os.path.join(out_dir, fn)
+            if os.path.isfile(fp):
+                if fn in expected_names or _TEMP_RE.match(fn) or fn == MARKER_FILENAME:
+                    os.remove(fp)
+        # 若目录已空则移除散图目录；若里面还有本工具未识别的用户文件则保留目录不硬删
+        if os.path.isdir(out_dir) and not os.listdir(out_dir):
+            os.rmdir(out_dir)
+        elif os.path.isdir(out_dir):
+            cleanup_warn = "目录内存在非本次生成文件，散图目录已保留"
+    except OSError as e:
+        cleanup_warn = f"中间散图清理部分失败: {e}"[:80]
+    return True, cleanup_warn, {"src_bytes": src_sum, "out_bytes": cbz_bytes, "files_in_cbz": len(entries), "n_img": n_img}
+
+
+def collect_cbz_groups(sources, dest, args, build_tasks_fn):
+    """为 CBZ 模式收集每个直接含图片目录的打包任务（不直接改外部散图状态）。"""
+    # 先复用 build_tasks 获取精确映射，再按直接含图片目录分组
+    copies, tasks, fallbacks = build_tasks_fn(args, dest)
+    fb_list = getattr(build_tasks_fn, "__self__", None)
+    folder_bases = getattr(fb_list, "_folder_bases", [])
+    groups = collect_image_groups(copies, tasks, fallbacks, folder_bases)
+    out = []
+    used_cbz = {}
+    for g in sorted(groups, key=lambda x: norm_key(x["out_dir"])):
+        cbz_p, mk_p = cbz_output_paths(g["out_dir"], dest, folder_bases)
+        # 避免不同来源同名本冲突（例如两个来源下都有 EP01）
+        key = norm_key(cbz_p)
+        if key in used_cbz:
+            stem, ext = os.path.splitext(cbz_p)
+            k = 2
+            while norm_key(f"{stem} ({k}){ext}") in used_cbz:
+                k += 1
+            cbz_p = f"{stem} ({k}){ext}"
+            mk_p = cbz_p[:-4] + CBZ_MARK_SUFFIX
+            key = norm_key(cbz_p)
+        used_cbz[key] = True
+        g["cbz_path"] = cbz_p
+        g["cbz_marker"] = mk_p
+        out.append(g)
+    return out, copies, tasks, fallbacks, folder_bases
+
+
 def build_task_report(dest, run_sources, result, group_results):
     """生成输出根目录的 任务完成说明.txt 文本。"""
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -511,6 +742,8 @@ def build_task_report(dest, run_sources, result, group_results):
         f"状态：{status}",
         f"完成时间：{ts}",
         f"软件版本：v{APP_VERSION}",
+        f"压缩预设：{result.get('preset', PRESET_STANDARD)}（JPG q{result.get('jpg_quality', 82)}）",
+        f"输出形式：{('CBZ 漫画包（Store 仅存储）' if result.get('output_cbz') else '文件夹散图 + WebP')}",
         f"本次用时：{fmt_secs(result.get('elapsed', 0))}",
         f"输出位置：{dest}",
         "来源：",
@@ -523,8 +756,11 @@ def build_task_report(dest, run_sources, result, group_results):
         "",
         "二、漫画目录「已压缩.txt」标记核对",
         f"含图片目录共 {n_groups} 个：标记已写入/已核对通过 {n_ok_groups} 个，未标记或未通过 {n_groups - n_ok_groups} 个。",
-        "判别方法：目录下有可正常打开、内容正常的 已压缩.txt，即代表该目录图片已整批完成。",
+        ("判别方法：看到同名「第X话.已压缩.txt」和 .cbz 文件同时存在，即代表该本漫画已整本完成并打包。"
+         if result.get("output_cbz") else "判别方法：目录下有可正常打开、内容正常的 已压缩.txt，即代表该目录图片已整批完成。"),
     ]
+    if result.get("output_cbz"):
+        lines.insert(-1, f"本次生成/更新 CBZ 本数：{result.get('cbz_done_books', 0)} 本（全部或部分续传跳过：{done_ex} 本）。")
     bad_groups = [r for r in group_results if not r["ok"]]
     if bad_groups:
         lines.append("未标记/未通过的目录：")
@@ -580,7 +816,7 @@ class App(ctk.CTk):
         super().__init__()
         ctk.set_appearance_mode("light")
         self.title("WebP 批量压缩工具")
-        self.geometry("1240x960")
+        self.geometry("1240x1058")
         self.minsize(1080, 860)
         self.configure(fg_color=BG)
         ico = os.path.join(RES_DIR, "app_icon.ico")
@@ -610,6 +846,9 @@ class App(ctk.CTk):
             pass
         self.workers = init_workers
         self.workers_var = ctk.StringVar(value=str(init_workers))
+        init_preset = saved.get("preset") if saved.get("preset") in PRESET_LABELS else PRESET_STANDARD
+        self.preset_var = ctk.StringVar(value=init_preset)
+        self.output_cbz_var = ctk.BooleanVar(value=bool(saved.get("output_cbz", False)))
         self.lock_label_var = ctk.StringVar(value="")
         self._run_sources = []
         self._run_dest = ""
@@ -638,7 +877,8 @@ class App(ctk.CTk):
         top.grid(row=0, column=0, sticky="ew", padx=32, pady=(20, 12))
         top.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(top, text="WebP 批量压缩工具", font=f_title, text_color=TEXT).grid(row=0, column=0, sticky="w")
-        ctk.CTkLabel(top, text=FIXED_RULE_TEXT, font=f_small, text_color=SUB).grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self.lbl_top_rule = ctk.CTkLabel(top, text=PRESET_SUBTITLES.get(self.preset_var.get(), FIXED_RULE_TEXT), font=f_small, text_color=SUB)
+        self.lbl_top_rule.grid(row=1, column=0, sticky="w", pady=(6, 0))
         ctk.CTkLabel(top, textvariable=self.lock_label_var, font=f_small13, text_color=SUB).grid(row=0, column=1, rowspan=2, sticky="e")
 
         body = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
@@ -710,6 +950,29 @@ class App(ctk.CTk):
                      font=f_small, text_color=SUB).grid(row=0, column=6, sticky="w", padx=(0, 24), pady=14)
         self._on_workers_change(self.workers_var.get())
 
+        # 第二行：压缩预设下拉（默认标准压缩，可选温和二压）
+        ctk.CTkLabel(card2, text="压缩预设：", font=f_body_b, text_color=TEXT).grid(row=1, column=0, sticky="w", padx=(24, 4), pady=(0, 14))
+        self.opt_preset = ctk.CTkOptionMenu(card2, values=PRESET_LABELS, variable=self.preset_var,
+                                           width=150, height=34, corner_radius=8, font=f_btn,
+                                           fg_color=SOFT, button_color=SOFT, button_hover_color="#EAF2FB",
+                                           text_color=TEXT, dropdown_fg_color="#FFFFFF", dropdown_text_color=TEXT,
+                                           dropdown_hover_color="#EAF2FB", command=self._on_preset_change)
+        self.opt_preset.grid(row=1, column=1, sticky="w", padx=(4, 16), pady=(0, 14))
+        self.preset_desc_var = ctk.StringVar(value=PRESET_SUBTITLES.get(self.preset_var.get(), FIXED_RULE_TEXT))
+        ctk.CTkLabel(card2, textvariable=self.preset_desc_var, font=f_small, text_color=SUB,
+                     wraplength=760, justify="left").grid(row=1, column=2, columnspan=5, sticky="w", padx=(0, 20), pady=(0, 14))
+        self._on_preset_change(self.preset_var.get())
+
+        # 第三行：输出成 CBZ 开关（默认关闭，Store 仅存储模式）
+        ctk.CTkLabel(card2, text="输出格式：", font=f_body_b, text_color=TEXT).grid(row=2, column=0, sticky="w", padx=(24, 4), pady=(0, 16))
+        self.output_cbz_var = getattr(self, "output_cbz_var", None) or ctk.BooleanVar(value=False)
+        self.chk_output_cbz = ctk.CTkCheckBox(card2, text="输出成 CBZ（每个漫画目录打一本，Store 仅存储、不再二次压缩）",
+                                             variable=self.output_cbz_var, onvalue=True, offvalue=False,
+                                             font=f_body, text_color=TEXT, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                                             checkbox_width=22, checkbox_height=22, corner_radius=6,
+                                             command=self._on_cbz_toggle)
+        self.chk_output_cbz.grid(row=2, column=1, columnspan=6, sticky="w", padx=(4, 20), pady=(0, 16))
+
         # ---------- 卡片 3：执行与进度（日志区随窗口拉伸） ----------
         card3 = ctk.CTkFrame(body, fg_color=CARD, corner_radius=12, border_width=1, border_color=LINE)
         card3.grid(row=2, column=0, sticky="nsew", pady=(14, 0))
@@ -744,9 +1007,30 @@ class App(ctk.CTk):
         except Exception:  # noqa
             n = DEFAULT_WORKERS
         self.workers = max(1, min(MAX_WORKERS, n))
-        self.lock_label_var.set(f"并行 {self.workers} 进程 · 子进程低优先级")
+        self.lock_label_var.set(f"{self.preset_var.get()} · 并行 {self.workers} 进程 · 子进程低优先级")
         if getattr(self, "_ui_ready", False):
             self._save_session()
+
+    def _on_preset_change(self, value):
+        if value not in PRESET_LABELS:
+            value = PRESET_STANDARD
+            self.preset_var.set(value)
+        psub = PRESET_SUBTITLES[value]
+        self.preset_desc_var.set(psub)
+        self._refresh_top_subtitle()
+        self.lock_label_var.set(f"{value} · 并行 {self.workers} 进程 · 子进程低优先级")
+        if getattr(self, "_ui_ready", False):
+            self._save_session()
+
+    def _on_cbz_toggle(self):
+        if getattr(self, "_ui_ready", False):
+            self._save_session()
+
+    def _refresh_top_subtitle(self):
+        cur = self.preset_var.get() if hasattr(self, "preset_var") else PRESET_STANDARD
+        label = PRESET_SUBTITLES.get(cur, FIXED_RULE_TEXT)
+        if hasattr(self, "lbl_top_rule"):
+            self.lbl_top_rule.configure(text=label)
 
     # -------------------------------------------------------- 列表/日志工具
     def _append_log(self, msg):
@@ -806,7 +1090,7 @@ class App(ctk.CTk):
 
     def _set_controls_running(self, running):
         state = "disabled" if running else "normal"
-        for b in (self.btn_add_dir, self.btn_add_files, self.btn_clear, self.entry_dest, self.opt_workers):
+        for b in (self.btn_add_dir, self.btn_add_files, self.btn_clear, self.entry_dest, self.opt_workers, self.opt_preset, self.chk_output_cbz):
             try:
                 b.configure(state=state)
             except Exception:  # noqa
@@ -1080,6 +1364,10 @@ class App(ctk.CTk):
             self.dest_var.set(saved_dest)
         if restored:
             self._refresh_list()
+        if self.preset_var.get() in PRESET_SUBTITLES:
+            self.preset_desc_var.set(PRESET_SUBTITLES[self.preset_var.get()])
+            self._refresh_top_subtitle()
+            self.lock_label_var.set(f"{self.preset_var.get()} · 并行 {self.workers} 进程 · 子进程低优先级")
         if restored or saved_dest:
             msg = f"已恢复上次任务：{len(self.sources)} 项来源"
             if saved_dest:
@@ -1110,7 +1398,8 @@ class App(ctk.CTk):
                 self._last_run = None
             data = {"version": STATE_VERSION, "saved_at": time.time(),
                     "sources": [dict(s) for s in self.sources],
-                    "dest": dest_str, "workers": self.workers,
+                    "dest": dest_str, "workers": self.workers, "preset": self.preset_var.get(),
+                    "output_cbz": bool(self.output_cbz_var.get()),
                     "job": job, "last_run": getattr(self, "_last_run", None)}
             save_state(data)
 
@@ -1123,6 +1412,8 @@ class App(ctk.CTk):
                     "sources": getattr(self, "_run_sources", [dict(s) for s in self.sources]),
                     "dest": getattr(self, "_run_dest", self.dest_var.get()),
                     "workers": getattr(self, "_run_workers", self.workers),
+                    "preset": getattr(self, "_run_preset", self.preset_var.get()),
+                    "output_cbz": bool(getattr(self, "_run_cbz", False)),
                     "job": job, "last_run": last_run}
             save_state(data)
 
@@ -1204,17 +1495,24 @@ class App(ctk.CTk):
         self.progress.set(0)
         self.status_var.set("正在扫描待处理文件…")
         self.detail_var.set("")
-        self._append_log(f"开始：{len(self.sources)} 项来源 → {dest}（并行 {self.workers} 进程）")
+        preset = self.preset_var.get() if self.preset_var.get() in PRESET_LABELS else PRESET_STANDARD
+        jpg_q = PRESET_JPG_QUALITY[preset]
+        output_cbz = bool(self.output_cbz_var.get())
+        self._append_log(f"开始：{len(self.sources)} 项来源 → {dest}（预设「{preset}」JPG q{jpg_q} · {'输出 CBZ (Store)' if output_cbz else '文件夹输出'} · 并行 {self.workers} 进程）")
+        self._append_log(PRESET_NOTES[preset])
         self._save_session()
         self._run_sources = [dict(s) for s in self.sources]
         self._run_dest = self.dest_var.get().strip().strip('"')
         self._run_workers = self.workers
+        self._run_preset = preset
+        self._run_cbz = output_cbz
         args = SimpleNamespace(
             cwebp=cwebp, gif2webp=gif2webp, dry_run=False, overwrite=True, keep_icc=False, no_sharp_yuv=False,
-            jpg_quality=82, png_quality=85, effort=6, nl_level=60, nl_ratio=0.30,
+            jpg_quality=jpg_q, png_quality=85, effort=6, nl_level=60, nl_ratio=0.30,
             gif_mode="lossless", gif_quality=82, avif_quality=60, keep_larger=False, replace=False,
         )
-        threading.Thread(target=self._worker, args=(args, dest, self.workers), daemon=True).start()
+        target_fn = self._worker_cbz if output_cbz else self._worker
+        threading.Thread(target=target_fn, args=(args, dest, self.workers), daemon=True).start()
 
     def _ui_progress(self, snap):
         self.progress.set(snap["frac"])
@@ -1289,6 +1587,7 @@ class App(ctk.CTk):
                 result0 = {"all_done": True, "done_existing": done_existing, "done_comp": done_comp,
                            "done_copy": done_copy, "done_orig": done_orig, "elapsed": time.time() - t_start,
                            "err": 0, "marker_verified": marker_verified,
+                           "preset": getattr(self, "_run_preset", PRESET_STANDARD), "jpg_quality": args.jpg_quality,
                            "run_sources": getattr(self, "_run_sources", self.sources)}
                 run_sources0 = result0["run_sources"]
                 mstats = finalize_markers_and_report(dest, run_sources0, groups_all, result0, write_markers=True)
@@ -1459,7 +1758,8 @@ class App(ctk.CTk):
         elapsed = time.time() - t_start
         flush_progress("cancelled" if cancelled else "completed", force=True)
         result = {"total": total, "ok": ok, "copied": copied, "copied_bytes": copied_bytes, "skip_larger": skip_larger,
-                  "skip_bytes": skip_bytes, "err": err,
+                  "skip_bytes": skip_bytes, "err": err, "preset": getattr(self, "_run_preset", PRESET_STANDARD),
+                  "jpg_quality": args.jpg_quality,
                   "errors": errors[:8], "elapsed": elapsed, "out_bytes": out_bytes, "ok_src_bytes": ok_src_bytes,
                   "ok_out_bytes": ok_out_bytes, "modes": modes, "cancelled": cancelled,
                   "done_existing": done_existing, "done_comp": done_comp, "done_copy": done_copy, "done_orig": done_orig,
@@ -1469,6 +1769,272 @@ class App(ctk.CTk):
         result["marker_stats"] = mstats
         self.after(0, self._finish, result)
 
+    def _worker_cbz(self, args, dest, workers):
+        """CBZ 模式执行器：每个直接含图片的目录 -> 中间散图 -> Store CBZ -> 校验后删散图。"""
+        t_start = time.time()
+        try:
+            groups, copies_all, tasks_all, fallbacks, folder_bases = collect_cbz_groups(
+                self.sources, dest, args, self.build_tasks)
+        except Exception as e:  # noqa
+            self.after(0, self._finish, {"fatal": str(e)})
+            return
+
+        job_data = {"dest": norm_key(dest),
+                    "source_paths": [norm_key(s["path"]) for s in getattr(self, "_run_sources", self.sources)],
+                    "skipped_larger": {}}
+        self._job = job_data
+        run_sources = getattr(self, "_run_sources", self.sources)
+        preset = getattr(self, "_run_preset", PRESET_STANDARD)
+
+        # 1) 并行核对已有 .cbz 是否已完成（CRC + 源清单未变）
+        self.after(0, lambda: self.status_var.set(f"正在核对已有 CBZ 0 / {len(groups)}…"))
+        n_groups = len(groups)
+        ok_set = set()
+        check_idx = [0]
+        lock = threading.Lock()
+
+        def check_one(pair):
+            i, g = pair
+            src_m = source_book_manifest(g["items"])
+            ok, _ = verify_cbz(g["cbz_path"], src_m) if src_m is not None else (False, "源不可访问")
+            with lock:
+                check_idx[0] += 1
+                if ok:
+                    ok_set.add(i)
+                if check_idx[0] % 4 == 0 or check_idx[0] == n_groups:
+                    done_c = check_idx[0]
+                    self.after(0, lambda d=done_c: self._ui_cbz_check(d, n_groups))
+
+        with cf.ThreadPoolExecutor(max_workers=min(8, max(2, workers))) as ex:
+            list(ex.map(check_one, enumerate(groups)))
+
+        pending_groups = [(i, g) for i, g in enumerate(groups) if i not in ok_set]
+        # 已完成的组：确保无残留的同名中间散图目录（上次极端中断时可能留下，若与 cbz 对应目录一致则清理其内本组输出）
+        # 这里不强制删已有散图目录，避免误删用户文件；只针对本次未完成的组处理中间目录。
+        done_books_skip = len(ok_set)
+        if done_books_skip:
+            self.after(0, lambda n=done_books_skip: self._append_log(f"断点续传：{n} 本 CBZ 已通过 CRC 与源清单核对，直接跳过"))
+
+        # 2) 处理每个未完成的漫画本
+        total_books = len(pending_groups)
+        done_books = ok_books = err_books = 0
+        ok_files = copied_files = orig_files = err_files = 0
+        src_bytes_tot = out_bytes_tot = 0
+        modes = {}
+        errors = []
+        group_results = []
+        cancelled = False
+        work_root = os.path.join(dest, f".webpforge_cbz_tmp.{os.getpid()}")
+        self.after(0, lambda: self.progress.set(0))
+
+        for seq, (gi, g) in enumerate(pending_groups, 1):
+            if self.cancel_event.is_set():
+                cancelled = True
+                break
+            book_label = os.path.basename(g["out_dir"].rstrip("\\/"))
+            self.after(0, lambda s=seq, tb=total_books, bl=book_label, sk=done_books_skip: self.status_var.set(
+                f"正在处理第 {s}/{tb} 本（另有 {sk} 本续传跳过）：{bl}"))
+            self._append_log(f"开始打包本 {seq}/{total_books}：{book_label}")
+
+            # 每本使用独立的临时散图目录，目录名对应 out_dir 的散图位置（任务映射已生成到 out_dir）
+            # 为了让 build_tasks 算好的 dst 直接用（保留原子校验/冲突命名），直接用 out_dir 作为中间散图目录，
+            # 打包成功验证后 pack_group_to_cbz 会删掉这些散图文件并移除空目录，最终只留下同名 .cbz。
+            out_dir = g["out_dir"]
+            os.makedirs(out_dir, exist_ok=True)
+
+            # 若 out_dir 里留有旧的同名散图，先由本次任务覆盖写入，不整目录删除（保护用户其它文件）
+            c_t = [(idx, s, d) for (idx, s, d) in copies_all if norm_key(os.path.dirname(d)) == norm_key(out_dir)]
+            t_t = [t for t in tasks_all if norm_key(os.path.dirname(t[2])) == norm_key(out_dir)]
+
+            b_ok = b_copied = b_orig = b_err = 0
+            b_src_b = b_out_b = 0
+            # 先复制非图片文件（进中间散图目录，随后打进 CBZ）
+            if c_t and not self.cancel_event.is_set():
+                with cf.ThreadPoolExecutor(max_workers=min(4, max(2, workers))) as ex:
+                    for rec in ex.map(copy_one, c_t):
+                        if rec["status"] == "copied":
+                            b_copied += 1
+                            b_out_b += rec["out_bytes"]
+                        else:
+                            b_err += 1
+                            errors.append({"src": rec["src"], "err": rec["err"]})
+            # 压缩本内图片
+            if t_t and not self.cancel_event.is_set():
+                pend = set()
+                it = iter(t_t)
+                cancelled_b = False
+
+                def sub_more(ex):
+                    while len(pend) < workers * 2 and not self.cancel_event.is_set():
+                        try:
+                            pend.add(ex.submit(core.convert_one, next(it)))
+                        except StopIteration:
+                            break
+
+                with cf.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+                    sub_more(ex)
+                    while pend:
+                        ds, pend = cf.wait(pend, return_when=cf.FIRST_COMPLETED)
+                        if self.cancel_event.is_set() and not cancelled_b:
+                            cancelled_b = True
+                            cancelled = True
+                            for f in list(pend):
+                                f.cancel()
+                            core.terminate_active()
+                        for fut in ds:
+                            if fut.cancelled():
+                                continue
+                            try:
+                                rec = fut.result()
+                            except Exception as e:  # noqa
+                                b_err += 1
+                                errors.append({"src": "(unknown)", "err": str(e)[:120]})
+                                continue
+                            if rec["status"] == "ok":
+                                b_ok += 1
+                                b_src_b += rec["src_bytes"]
+                                b_out_b += rec["out_bytes"]
+                                modes[rec["mode"]] = modes.get(rec["mode"], 0) + 1
+                            elif rec["status"] == "error":
+                                if not self.cancel_event.is_set():
+                                    b_err += 1
+                                    errors.append({"src": rec["src"], "err": rec["err"]})
+                            else:
+                                fb = fallbacks.get(os.path.normcase(rec["dst"]))
+                                if fb:
+                                    cr = copy_one((0, rec["src"], fb))
+                                    if cr["status"] == "copied":
+                                        b_orig += 1
+                                        b_src_b += rec["src_bytes"]
+                                        b_out_b += cr["out_bytes"]
+                                        modes["orig-copy"] = modes.get("orig-copy", 0) + 1
+                                    else:
+                                        b_err += 1
+                                        errors.append({"src": rec["src"], "err": str(cr.get("err", ""))[:120]})
+                            done_books[0] if False else None
+                        done_books_so_far = ok_books
+                        self.after(0, lambda b=book_label, bn=b_ok, bo=b_orig, be=b_err: self._ui_cbz_book_progress(
+                            b, seq, total_books, done_books_skip, bn, bo, be))
+                        if not cancelled:
+                            sub_more(ex)
+
+            ok_files += b_ok
+            copied_files += b_copied
+            orig_files += b_orig
+            err_files += b_err
+            src_bytes_tot += b_src_b
+            out_bytes_tot += b_out_b
+
+            if cancelled or b_err:
+                # 未完整或取消：不生成 CBZ，不写 CBZ 标记；清理本次写在该 out_dir 的残留中间文件
+                # 保留已完成散图供下次续传（下次 _worker_cbz 重跑该本时按 overwrite 重写未完整文件）
+                err_books += 1
+                reason = "运行被取消，本未完整打包" if cancelled else f"本内存在 {b_err} 个失败文件"
+                group_results.append({"out_dir": g["cbz_path"], "ok": False, "reason": reason})
+                # 若旧 CBZ 仍在但源已变更则不匹配标记，verify_cbz 会拒绝，避免误认
+                self._append_log(f"未生成 CBZ：{book_label} — {reason}")
+            else:
+                ok_pk, msg, st_pk = pack_group_to_cbz(
+                    g, g["cbz_path"], g["cbz_marker"], work_root,
+                    preset=preset, jpg_quality=args.jpg_quality)
+                if ok_pk:
+                    ok_books += 1
+                    done_books += 1
+                    src_bytes_tot = src_bytes_tot  # already counted via b_src_b
+                    group_results.append({"out_dir": g["cbz_path"], "ok": True, "reason": msg or "ok"})
+                    self._append_log(
+                        f"CBZ 完成：{os.path.basename(g['cbz_path'])}（包内 {st_pk.get('files_in_cbz', 0)} 个文件，"
+                        f"{human_size(st_pk.get('out_bytes', 0))}，Store 存储 + CRC 校验通过，中间散图已清理）"
+                        + (f" [提示：{msg}]" if msg else ""))
+                else:
+                    err_books += 1
+                    group_results.append({"out_dir": g["cbz_path"], "ok": False, "reason": msg})
+                    self._append_log(f"CBZ 打包失败：{book_label} — {msg}")
+
+            # 保存会话进度
+            last_run = {"started_at": t_start, "updated_at": time.time(),
+                        "status": "cancelled" if cancelled else "running",
+                        "all_total": len(groups), "processed": done_books_skip + ok_books,
+                        "ok": ok_files, "copied": copied_files, "skip_larger": orig_files, "err": err_files,
+                        "done_existing": done_books_skip}
+            self._save_run_progress(job_data, last_run)
+            if cancelled:
+                break
+
+        # 纯非图片目录（不属于任何含图片漫画目录的复制任务）仍按原样复制到输出目录，保持完整镜像
+        group_dirs_norm = {norm_key(g["out_dir"]) for g in groups}
+        leftover_copies = [c for c in copies_all if norm_key(os.path.dirname(c[2])) not in group_dirs_norm]
+        # 只补做尚不存在的纯非图片复制任务（按大小+mtime判断）
+        rem_leftover = []
+        for lc in leftover_copies:
+            try:
+                sd = os.stat(lc[2])
+                ss = os.stat(lc[1])
+                if not (sd.st_size == ss.st_size and sd.st_mtime >= ss.st_mtime - 1):
+                    rem_leftover.append(lc)
+            except OSError:
+                rem_leftover.append(lc)
+        if rem_leftover and not cancelled:
+            with cf.ThreadPoolExecutor(max_workers=min(4, max(2, workers))) as ex:
+                for rec in ex.map(copy_one, rem_leftover):
+                    if rec["status"] != "copied" and not cancelled:
+                        errors.append({"src": rec["src"], "err": rec.get("err", "copy failed")})
+
+        elapsed = time.time() - t_start
+        status = "cancelled" if cancelled else "completed"
+        self._save_run_progress(job_data, {
+            "started_at": t_start, "updated_at": time.time(), "status": status,
+            "all_total": len(groups), "processed": done_books_skip + ok_books,
+            "ok": ok_files, "copied": copied_files, "skip_larger": orig_files, "err": err_files,
+            "done_existing": done_books_skip})
+        try:
+            shutil.rmtree(work_root, ignore_errors=True)
+        except Exception:  # noqa
+            pass
+
+        total_cbz_ok = done_books_skip + ok_books
+        is_all_done = (not cancelled and err_books == 0 and err_files == 0 and ok_books == 0
+                       and done_books_skip == len(groups) and len(groups) > 0)
+        if not groups and not cancelled:
+            self.after(0, self._finish, {"fatal": "没有找到直接含图片的漫画目录。"})
+            return
+        result = {
+            "total": sum(len(g["items"]) for _, g in pending_groups),
+            "ok": ok_files, "copied": copied_files, "copied_bytes": 0, "skip_larger": orig_files,
+            "skip_bytes": 0, "err": err_files + err_books, "errors": errors[:8], "elapsed": elapsed,
+            "out_bytes": out_bytes_tot, "ok_src_bytes": src_bytes_tot, "ok_out_bytes": out_bytes_tot,
+            "modes": modes, "cancelled": cancelled, "done_existing": done_books_skip,
+            "done_comp": 0, "done_copy": 0, "done_orig": 0, "all_total": len(groups),
+            "marker_verified": done_books_skip, "run_sources": run_sources, "dest": dest,
+            "output_cbz": True, "preset": preset, "jpg_quality": args.jpg_quality,
+            "cbz_done_books": ok_books, "all_done_cbz": is_all_done,
+        }
+        group_results_full = ([{"out_dir": g["cbz_path"], "ok": True, "reason": "续传核对通过"}
+                               for i, g in enumerate(groups) if i in ok_set] + group_results)
+        mstats = {"groups": len(groups), "ok_groups": total_cbz_ok, "written": ok_books,
+                  "refreshed": 0, "kept": done_books_skip, "removed_stale": 0,
+                  "report_path": os.path.join(dest, TASK_REPORT_FILENAME)}
+        try:
+            rt = build_task_report(dest, run_sources, result, group_results_full)
+            rt = rt.replace("含图片目录共", "含图片漫画本共")
+            _atomic_write_utf8(mstats["report_path"], rt)
+        except OSError as e:
+            mstats["report_error"] = str(e)
+        result["marker_stats"] = mstats
+        self.after(0, self._finish, result)
+
+    def _ui_cbz_check(self, checked, total):
+        if not self.running:
+            return
+        self.status_var.set(f"正在核对已有 CBZ {checked} / {total}（Store/CRC 与源清单）…")
+        self.detail_var.set("已完整且源未改动的 .cbz 将直接跳过，不重新压缩")
+
+    def _ui_cbz_book_progress(self, book, seq, total_books, skipped, ok_n, orig_n, err_n):
+        if not self.running:
+            return
+        self.status_var.set(f"正在压缩本 {seq}/{total_books}（已完成跳过 {skipped} 本）：{book}")
+        self.detail_var.set(f"本内进度：压缩 {ok_n} · 未变小存原图 {orig_n}" + (f" · 失败 {err_n}" if err_n else ""))
+
     def _finish(self, res):
         self.running = False
         self._set_controls_running(False)
@@ -1477,6 +2043,35 @@ class App(ctk.CTk):
             self.detail_var.set("")
             self._append_log("错误：" + res["fatal"])
             messagebox.showerror("提示", res["fatal"])
+            return
+        if res.get("output_cbz"):
+            ms = res.get("marker_stats") or {}
+            if res.get("all_done_cbz"):
+                self.progress.set(1.0)
+                de = res["done_existing"]
+                self.status_var.set(f"全部已完成：{de} 本 CBZ 已存在且核对通过（Store/CRC + 源清单），无需重新处理")
+                self.detail_var.set(f"进度已保存；任务完成说明：{TASK_REPORT_FILENAME}")
+                self._append_log(self.status_var.get())
+                if ms.get("report_path"):
+                    self._append_log(f"已生成任务说明：{ms['report_path']}")
+            elif res.get("cancelled"):
+                self.status_var.set(f"已取消：已完成 CBZ {res.get('done_existing',0)+res.get('cbz_done_books',0)} 本（本次新打包 {res.get('cbz_done_books',0)} 本）")
+                self.detail_var.set("已完成的 CBZ 完整保留；未完成的中间散图已保留供下次续传，进度已保存")
+                self._append_log(self.status_var.get())
+            else:
+                nb = res.get("cbz_done_books", 0) + res.get("done_existing", 0)
+                pct = (1 - res["ok_out_bytes"] / res["ok_src_bytes"]) * 100 if res.get("ok_src_bytes") else 0.0
+                self.progress.set(1.0 if not res.get("err") else self.progress.get())
+                self.status_var.set(f"CBZ 完成：共 {nb} 本已就绪（本次新打包 {res.get('cbz_done_books',0)} 本 · 续传跳过 {res.get('done_existing',0)} 本）"
+                                   + (f" · 未完成/失败 {ms.get('groups',0)-ms.get('ok_groups',0)} 本" if ms.get("groups",0) != ms.get("ok_groups",0) else ""))
+                self.detail_var.set(f"本次压缩部分 {human_size(res['ok_src_bytes'])} → {human_size(res['ok_out_bytes'])}（-{pct:.1f}%）· 用时 {fmt_secs(res['elapsed'])}")
+                self._append_log(self.status_var.get())
+                if res.get("modes"):
+                    self._append_log("编码模式：" + "，".join(f"{k}×{v}" for k, v in sorted(res["modes"].items())))
+            if ms.get("report_path"):
+                self._append_log(f"已生成任务说明：{ms['report_path']}")
+            if os.path.isdir(self.output_dir):
+                self.btn_open.configure(state="normal")
             return
         if res.get("all_done"):
             de = res["done_existing"]
