@@ -11,17 +11,17 @@ Add folders or files, pick an output folder, press **Start** — WebP Forge shri
 ## Features
 
 - **Folders or files, multi-select** — pick several folders at once in the native Windows dialog (Ctrl/Shift), or select many files; folders keep their original directory structure in the output.
-- **Two compression presets (v1.8.0)** — a **压缩预设 (Compression preset)** selector next to the output options:
+- **Two compression presets** — a **压缩预设 (Compression preset)** selector next to the output options:
   - **标准压缩 (Standard, default)** — JPG `q82 -m 6 -sharp_yuv` for original photo/image libraries, best compression ratio.
   - **温和二压 (Gentle 2nd-pass)** — JPG `q88 -m 6 -sharp_yuv`, intended for JPGs that were *already manually compressed* to avoid heavy generational quality loss on a second lossy encode (output is somewhat larger than Standard).
   - PNG (`q85` + near-lossless fallback), lossless GIF, BMP, non-image copying and "copy original if WebP isn't smaller" are identical across both presets. The selected preset is saved in `session.json` and restored on next launch (fresh default is always **标准压缩**). Note: resume skips unchanged existing outputs — to re-encode with a different preset, use a fresh/empty output folder.
-- **CBZ comic packaging output (v1.9.0, optional — off by default)** — tick **输出成 CBZ（每个漫画目录打一本，Store 仅存储、不再二次压缩）**:
+- **CBZ comic packaging output (optional — off by default)** — tick **输出成 CBZ（每个漫画目录打一本，Store 仅存储、不再二次压缩）**:
   - Every folder in the output tree that **directly contains images** is packed into one `.cbz` named after that folder, placed at its corresponding location in the output tree (e.g. `<out>\ComicSeries\Chapter01.cbz`). Folders with only non-image files are still mirrored by plain copy, not turned into empty CBZs.
   - **ZIP Store only (`ZIP_STORED`)** — WebP is already compressed, so no deflate pass is wasted. Entries are stored **flat** (no inner folders), sorted by filename: converted `.webp` results (or original-image copies when WebP wouldn't shrink) plus the folder's non-image files (notes etc.); marker files are never put inside the CBZ.
   - After the CBZ passes full CRC verification, intermediate scattered files produced by this run are cleaned up so only **`<name>.cbz` + `<name>.已压缩.txt`** remain beside each other (the human- and machine-readable completion marker). If the folder contains other unrelated user files, it is kept rather than force-deleted.
   - **Resume & repair** — on re-run the app verifies each existing `.cbz` (all entries Store, `testzip` CRC check, source file manifest digest). Valid chapters are skipped; only chapters with added/removed/changed source images or a corrupted `.cbz` are re-packed.
   - `任务完成说明.txt` is written at the root of the output folder after every run.
-- **Compressed-folder marker (v1.7.0, non-CBZ mode)** — when CBZ mode is off, every folder in the output tree that directly contains images gets a human-readable **`已压缩.txt`** (UTF-8 with BOM) once all of its images are processed and verified, with an embedded manifest digest checked and refreshed on re-runs. A brief **`任务完成说明.txt`** is written in the output root after every run.
+- **Compressed-folder marker (non-CBZ mode)** — when CBZ mode is off, every folder in the output tree that directly contains images gets a human-readable **`已压缩.txt`** (UTF-8 with BOM) once all of its images are processed and verified, with an embedded manifest digest checked and refreshed on re-runs. A brief **`任务完成说明.txt`** is written in the output root after every run.
 - **Fixed presets tuned on real data** (200-image benchmark):
 
   | Input | Standard (标准压缩) | Gentle 2nd-pass (温和二压) |
@@ -42,7 +42,7 @@ Add folders or files, pick an output folder, press **Start** — WebP Forge shri
 
 ## Download & use
 
-1. Download **`WebP-Forge-v1.9.0.exe`** from [Releases](https://github.com/fengziX/WebP-Forge/releases/latest).
+1. Download **`WebP-Forge-v1.3.exe`** from [Releases](https://github.com/fengziX/WebP-Forge/releases/latest).
 2. Double-click it (Windows 10/11, 64-bit). First launch unpacks in ~1–3 seconds.
    The exe is unsigned — on SmartScreen choose **More info → Run anyway**.
 3. Add folders/files → choose an output folder → pick **压缩预设** (standard for fresh libraries, 温和二压 for already-compressed JPGs) → optionally tick **输出成 CBZ** → **Start**.
@@ -106,10 +106,14 @@ LICENSE                 MIT
 
 ---
 
+## Versioning
+
+Since v1.3 the project uses a four-part counter (trailing .0 omitted): major update +1 in part 2 (1.3 → 1.4), minor update +1 in part 3 (1.3 → 1.3.1, resets part 4), patch/fix +1 in part 4 (1.3 → 1.3.0.1). Historical releases were renumbered onto this scale (old tags/Release entries were removed; current release corresponds to former v1.9.0).
+
 ## 中文简介
 
-- 从 [Releases](https://github.com/fengziX/WebP-Forge/releases/latest) 下载 `WebP-Forge-v1.9.0.exe`，双击即用（Windows 10/11 64 位）。
+- 从 [Releases](https://github.com/fengziX/WebP-Forge/releases/latest) 下载 `WebP-Forge-v1.3.exe`，双击即用（Windows 10/11 64 位）。
 - 固定规则与双预设：**标准压缩**（默认，JPG q82，适合原图）与 **温和二压**（JPG q88，适合以前已手动压缩过的 JPG 减少二次损失），选择自动保存恢复；PNG q85+近无损兜底、GIF 无损、其他格式原样复制、未变小保留原图不变。
-- **v1.9.0 输出成 CBZ（默认不勾选）**：勾选后每个直接含图片的目录打包成同名 `.cbz`（Store 仅存储不二次压缩，包含本目录图片结果与非图片文件、平铺不套子目录），CRC 校验通过后清理中间散图，只留 `.cbz` 和旁边的 `.已压缩.txt` 标记；断点续传直接核对 CBZ 完整性与源清单，只重打变动或损坏的本。
+- **输出成 CBZ（默认不勾选）**：勾选后每个直接含图片的目录打包成同名 `.cbz`（Store 仅存储不二次压缩，包含本目录图片结果与非图片文件、平铺不套子目录），CRC 校验通过后清理中间散图，只留 `.cbz` 和旁边的 `.已压缩.txt` 标记；断点续传直接核对 CBZ 完整性与源清单，只重打变动或损坏的本。
 - 非 CBZ 模式下每个直接含图片的输出目录仍写 `已压缩.txt`；每次运行结束都在输出根目录写 `任务完成说明.txt`。
 - 原文件永不修改或删除；子进程低于正常优先级，不卡前台；支持断点续传与会话自动恢复。

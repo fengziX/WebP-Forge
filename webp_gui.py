@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WebP 批量压缩工具（GUI） v1.9.0
+"""WebP 批量压缩工具（GUI） v1.3
 
 功能：添加文件夹（系统原生对话框，可多选）/ 添加文件（可多选）→ 选择输出文件夹 → 开始压缩（无预览）。
 固定压缩规则（与 convert_to_webp.py 默认值一致）：
@@ -30,6 +30,8 @@
           使用 ZIP Store（仅存储、不二次压缩）模式；包内含图片结果（WebP 或未变小原图）与
           该目录非图片文件，按文件名排序、不套子文件夹。打包并校验 CRC 通过后清理中间散图，
           只留 .cbz 与同名的「第01话.已压缩.txt」标记；断点续传直接核对 .cbz 条目/CRC 与源清单。
+  v1.3（版本号重排，功能等同原 v1.9.0）：自本版起启用新加号规范——大更新第二位 +1（+0.1）、
+          小更新第三位 +1（+0.01）、小修复第四位 +1（+0.001），末尾 .0 省略显示。
 性能策略：并行进程数可在界面调整（1..CPU 逻辑线程，默认 CPU线程-2，上限 16）；
         所有编码子进程以“低于正常”优先级运行（BELOW_NORMAL_PRIORITY_CLASS），
         空闲时可吃满 CPU，有前台程序时自动让路，不会把整机拖死。
@@ -79,7 +81,7 @@ FIXED_RULE_TEXT = "JPG q82 · PNG q85(+近无损兜底) · GIF 无损 · BMP q85
 CPU_THREADS = os.cpu_count() or 4
 DEFAULT_WORKERS = max(1, min(16, CPU_THREADS - 2))
 MAX_WORKERS = max(1, CPU_THREADS)
-APP_VERSION = "1.9.0"
+APP_VERSION = "1.3"
 CBZ_MARK_SUFFIX = ".已压缩.txt"
 CBZ_BEGIN = "[WEBPFORGE-CBZ-V1]"
 CBZ_END = "[/WEBPFORGE-CBZ-V1]"
